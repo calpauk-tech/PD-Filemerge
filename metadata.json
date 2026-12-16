@@ -1,0 +1,5 @@
+{
+  "name": "Planday Employee File Merger",
+  "description": "100% client-side tool to standardize, map outliers, and merge multiple employee CSV and Excel spreadsheets into one clean Planday-ready Excel file.",
+  "requestFramePermissions": []
+}

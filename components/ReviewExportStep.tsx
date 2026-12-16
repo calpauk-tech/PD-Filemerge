@@ -1,0 +1,985 @@
+import React, { useState, useMemo } from 'react';
+import {
+  ArrowLeft,
+  Download,
+  Search,
+  AlertTriangle,
+  CheckCircle2,
+  Pencil,
+  ChevronDown,
+  ChevronUp,
+  ChevronLeft,
+  ChevronRight,
+  FileSpreadsheet,
+  Users,
+  ShieldCheck,
+  Wand2,
+  RotateCcw,
+  Eye,
+  EyeOff,
+} from 'lucide-react';
+import type {
+  DuplicateDetectionConfig,
+  DuplicateGroup,
+  FileAlignmentSummary,
+  FileColumnMapping,
+  MasterColumn,
+  MergedRowWithLineage,
+  UploadedSpreadsheet,
+} from '../types';
+import {
+  analyzeMergedOuterWhitespace,
+  hasOuterWhitespace,
+  normalizeHeader,
+  splitOuterWhitespace,
+} from '../utils/spreadsheetEngine';
+
+interface ReviewExportStepProps {
+  files: UploadedSpreadsheet[];
+  masterColumns: MasterColumn[];
+  mappings: Record<string, FileColumnMapping>;
+  alignments: Record<string, FileAlignmentSummary>;
+  mergedRows: MergedRowWithLineage[];
+  dupConfig: DuplicateDetectionConfig;
+  duplicateGroups: DuplicateGroup[];
+  excludedRecordIds: Set<string>;
+  trimOuterWhitespace: boolean;
+  originalWhitespaceCellCount: number;
+  trimmedCellCount: number;
+  onToggleTrimOuterWhitespace: (enabled: boolean) => void;
+  onUpdateDupConfig: (next: DuplicateDetectionConfig) => void;
+  onToggleExcludeRecord: (recordId: string) => void;
+  onExcludeExtraDuplicates: () => void;
+  onKeepAllRows: () => void;
+  onRenameMasterColumn: (id: string, newName: string) => void;
+  onExportXlsx: (outputFileName: string) => Promise<{ exportedRowCount: number; downloadedName: string }>;
+  onBack: () => void;
+  onStartOver: () => void;
+}
+
+const PAGE_SIZE = 50;
+
+const renderWhitespaceTooltip = (val: string): string => {
+  if (!hasOuterWhitespace(val)) return val;
+  const { leading, trailing } = splitOuterWhitespace(val);
+  const parts: string[] = [];
+  if (leading.length > 0) parts.push(`${leading.length} leading`);
+  if (trailing.length > 0) parts.push(`${trailing.length} trailing`);
+  return `"${val}" (${parts.join(', ')} space${leading.length + trailing.length === 1 ? '' : 's'})`;
+};
+
+const WhitespaceHighlightedValue: React.FC<{ value: string; highlight: boolean }> = ({
+  value,
+  highlight,
+}) => {
+  if (!value) {
+    return <span className="text-gray-300">—</span>;
+  }
+  if (!highlight || !hasOuterWhitespace(value)) {
+    return <span className="whitespace-pre">{value}</span>;
+  }
+  const { leading, core, trailing } = splitOuterWhitespace(value);
+  return (
+    <span className="inline-flex items-center whitespace-pre">
+      {leading.length > 0 && (
+        <span
+          className="bg-amber-300 text-amber-950 font-mono rounded-xs px-0.5 text-[11px] leading-tight select-none"
+          title={`${leading.length} leading space${leading.length === 1 ? '' : 's'}`}
+        >
+          {'␣'.repeat(leading.length)}
+        </span>
+      )}
+      <span>{core}</span>
+      {trailing.length > 0 && (
+        <span
+          className="bg-amber-300 text-amber-950 font-mono rounded-xs px-0.5 text-[11px] leading-tight select-none"
+          title={`${trailing.length} trailing space${trailing.length === 1 ? '' : 's'}`}
+        >
+          {'␣'.repeat(trailing.length)}
+        </span>
+      )}
+    </span>
+  );
+};
+
+export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
+  files,
+  masterColumns,
+  mergedRows,
+  dupConfig,
+  duplicateGroups,
+  excludedRecordIds,
+  trimOuterWhitespace,
+  originalWhitespaceCellCount,
+  trimmedCellCount,
+  onToggleTrimOuterWhitespace,
+  onUpdateDupConfig,
+  onToggleExcludeRecord,
+  onExcludeExtraDuplicates,
+  onKeepAllRows,
+  onRenameMasterColumn,
+  onExportXlsx,
+  onBack,
+  onStartOver,
+}) => {
+  const todayStr = new Date().toISOString().split('T')[0];
+  const [outputFileName, setOutputFileName] = useState(`Planday_Merged_Employees_${todayStr}`);
+  const [showRenamePanel, setShowRenamePanel] = useState(false);
+  const [showDuplicatesPanel, setShowDuplicatesPanel] = useState(duplicateGroups.length > 0);
+  const [highlightSpaces, setHighlightSpaces] = useState(true);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [fileFilter, setFileFilter] = useState<string>('ALL');
+  const [rowStatusFilter, setRowStatusFilter] = useState<'all' | 'duplicates' | 'whitespace' | 'excluded'>('all');
+  const [page, setPage] = useState(1);
+  const [isExporting, setIsExporting] = useState(false);
+  const [exportSuccess, setExportSuccess] = useState<{ downloadedName: string; count: number } | null>(null);
+
+  const validFiles = useMemo(
+    () => files.filter((f) => !f.parseError && f.columns.length > 0),
+    [files]
+  );
+
+  const totalSkippedBlanks = useMemo(
+    () => validFiles.reduce((sum, f) => sum + f.skippedBlankRows, 0),
+    [validFiles]
+  );
+  const totalSkippedHidden = useMemo(
+    () => validFiles.reduce((sum, f) => sum + f.skippedHiddenRows, 0),
+    [validFiles]
+  );
+
+  const activeWhitespaceSummary = useMemo(
+    () => analyzeMergedOuterWhitespace(mergedRows, masterColumns),
+    [mergedRows, masterColumns]
+  );
+
+  const duplicateRecordIdSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const grp of duplicateGroups) {
+      for (const rec of grp.records) {
+        set.add(rec.recordId);
+      }
+    }
+    return set;
+  }, [duplicateGroups]);
+
+  // Validate master column names before export
+  const headerValidation = useMemo(() => {
+    const emptyIds = new Set<string>();
+    const dupIds = new Set<string>();
+    const seen = new Map<string, string[]>();
+
+    for (const col of masterColumns) {
+      const trimmed = col.name.trim();
+      if (!trimmed) {
+        emptyIds.add(col.id);
+        continue;
+      }
+      const norm = normalizeHeader(trimmed);
+      const list = seen.get(norm) || [];
+      list.push(col.id);
+      seen.set(norm, list);
+    }
+    for (const ids of seen.values()) {
+      if (ids.length > 1) ids.forEach((id) => dupIds.add(id));
+    }
+    return { emptyIds, dupIds, hasErrors: emptyIds.size > 0 || dupIds.size > 0 };
+  }, [masterColumns]);
+
+  const exportedRowCount = mergedRows.length - excludedRecordIds.size;
+
+  // Filtered preview rows
+  const filteredRows = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return mergedRows.filter((row) => {
+      if (fileFilter !== 'ALL' && row.fileId !== fileFilter) return false;
+      if (rowStatusFilter === 'duplicates' && !duplicateRecordIdSet.has(row.recordId)) return false;
+      if (rowStatusFilter === 'whitespace' && !activeWhitespaceSummary.rowIds.has(row.recordId)) return false;
+      if (rowStatusFilter === 'excluded' && !excludedRecordIds.has(row.recordId)) return false;
+
+      if (q) {
+        if (row.fileName.toLowerCase().includes(q)) return true;
+        return masterColumns.some((col) =>
+          (row.valuesByMasterId[col.id] || '').toLowerCase().includes(q)
+        );
+      }
+      return true;
+    });
+  }, [
+    mergedRows,
+    fileFilter,
+    rowStatusFilter,
+    searchQuery,
+    masterColumns,
+    duplicateRecordIdSet,
+    activeWhitespaceSummary,
+    excludedRecordIds,
+  ]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredRows.length / PAGE_SIZE));
+  const safePage = Math.min(page, totalPages);
+  const pageRows = useMemo(() => {
+    const start = (safePage - 1) * PAGE_SIZE;
+    return filteredRows.slice(start, start + PAGE_SIZE);
+  }, [filteredRows, safePage]);
+
+  const handleExportClick = async () => {
+    if (headerValidation.hasErrors || exportedRowCount === 0 || isExporting) return;
+    setIsExporting(true);
+    setExportSuccess(null);
+    try {
+      const result = await onExportXlsx(outputFileName);
+      setExportSuccess({
+        downloadedName: result.downloadedName,
+        count: result.exportedRowCount,
+      });
+    } finally {
+      setIsExporting(false);
+    }
+  };
+
+  return (
+    <div className="bg-white p-8 rounded-xl shadow-lg border border-gray-200 max-w-7xl mx-auto">
+      {/* Header */}
+      <div className="flex flex-col md:flex-row md:items-start md:justify-between gap-4 mb-6">
+        <div>
+          <h2 className="text-2xl font-bold text-gray-900">Review, Deduplicate &amp; Export</h2>
+          <p className="text-sm text-gray-500 mt-1">
+            Verify combined employee rows, review flagged duplicates, rename any output headers if needed, and download your standardized Excel file.
+          </p>
+        </div>
+        <div className="flex items-center gap-2 text-xs text-gray-600 bg-gray-50 border border-gray-200 rounded-lg px-3 py-2 shrink-0">
+          <ShieldCheck className="w-4 h-4 text-green-600 shrink-0" />
+          <span>Row-locked alignment verified · Local .xlsx export</span>
+        </div>
+      </div>
+
+      {/* Sanity-Check Metric Strip */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-6 pb-6 border-b border-gray-200">
+        <div className="p-4 rounded-xl border border-gray-200 bg-gray-50/60">
+          <p className="text-xs font-medium text-gray-500">Source Files Merged</p>
+          <p className="text-2xl font-bold text-gray-900 mt-1 tabular-nums">{validFiles.length}</p>
+          <p className="text-xs text-gray-500 mt-0.5 tabular-nums">
+            {masterColumns.length} standardized columns
+          </p>
+        </div>
+
+        <div className="p-4 rounded-xl border border-gray-200 bg-gray-50/60">
+          <p className="text-xs font-medium text-gray-500">Employees to Export</p>
+          <p className="text-2xl font-bold text-blue-700 mt-1 tabular-nums">
+            {exportedRowCount.toLocaleString()}
+          </p>
+          <p className="text-xs text-gray-500 mt-0.5 tabular-nums">
+            {excludedRecordIds.size > 0
+              ? `${excludedRecordIds.size} duplicate${excludedRecordIds.size === 1 ? '' : 's'} excluded`
+              : `From ${mergedRows.length.toLocaleString()} total rows`}
+          </p>
+        </div>
+
+        <div className="p-4 rounded-xl border border-gray-200 bg-gray-50/60">
+          <p className="text-xs font-medium text-gray-500">Hidden &amp; Blank Rows Excluded</p>
+          <p className="text-2xl font-bold text-gray-900 mt-1 tabular-nums">
+            {(totalSkippedHidden + totalSkippedBlanks).toLocaleString()}
+          </p>
+          <p className="text-xs text-gray-500 mt-0.5 tabular-nums">
+            {totalSkippedHidden.toLocaleString()} hidden · {totalSkippedBlanks.toLocaleString()} blank
+          </p>
+        </div>
+
+        <div className="p-4 rounded-xl border border-gray-200 bg-gray-50/60">
+          <p className="text-xs font-medium text-gray-500">Potential Duplicate Groups</p>
+          <p
+            className={`text-2xl font-bold mt-1 tabular-nums ${
+              duplicateGroups.length > 0 ? 'text-amber-700' : 'text-green-700'
+            }`}
+          >
+            {duplicateGroups.length}
+          </p>
+          <p className="text-xs text-gray-500 mt-0.5">
+            {duplicateGroups.length > 0 ? 'Flagged below for review' : 'No duplicates detected'}
+          </p>
+        </div>
+      </div>
+
+      {/* Collapsible Panel 1: Final Rename of Master Output Columns */}
+      <div className="mb-6 border border-gray-200 rounded-xl overflow-hidden">
+        <button
+          type="button"
+          onClick={() => setShowRenamePanel((v) => !v)}
+          className="w-full px-5 py-3.5 bg-gray-50 hover:bg-gray-100/80 flex items-center justify-between text-left transition-colors"
+        >
+          <div className="flex items-center gap-2.5">
+            <Pencil className="w-4 h-4 text-blue-600 shrink-0" />
+            <span className="text-sm font-bold text-gray-900">
+              Rename Output Columns Before Export
+            </span>
+            <span className="text-xs text-gray-500 hidden sm:inline">
+              — Customize final Sheet 1 headers without breaking any file mappings
+            </span>
+            {headerValidation.hasErrors && (
+              <span className="text-xs font-semibold text-red-600 ml-2">Fix header error</span>
+            )}
+          </div>
+          {showRenamePanel ? (
+            <ChevronUp className="w-4 h-4 text-gray-500 shrink-0" />
+          ) : (
+            <ChevronDown className="w-4 h-4 text-gray-500 shrink-0" />
+          )}
+        </button>
+
+        {showRenamePanel && (
+          <div className="p-5 border-t border-gray-200 bg-white">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+              {masterColumns.map((col, idx) => {
+                const isEmpty = headerValidation.emptyIds.has(col.id);
+                const isDup = headerValidation.dupIds.has(col.id);
+                return (
+                  <div key={col.id} className="flex flex-col gap-1">
+                    <label className="text-[11px] font-medium text-gray-500 tabular-nums">
+                      Column {idx + 1}
+                    </label>
+                    <input
+                      type="text"
+                      value={col.name}
+                      onChange={(e) => onRenameMasterColumn(col.id, e.target.value)}
+                      className={`px-3 py-1.5 text-sm border rounded-md focus:outline-none focus:ring-2 ${
+                        isEmpty || isDup
+                          ? 'border-red-400 bg-red-50/40 focus:ring-red-300'
+                          : 'border-gray-300 focus:ring-blue-500'
+                      }`}
+                    />
+                    {isEmpty && <span className="text-[11px] text-red-600">Header cannot be empty</span>}
+                    {isDup && <span className="text-[11px] text-red-600">Duplicate header name</span>}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Collapsible Panel 2: Potential Duplicates Review */}
+      <div className="mb-6 border border-gray-200 rounded-xl overflow-hidden">
+        <button
+          type="button"
+          onClick={() => setShowDuplicatesPanel((v) => !v)}
+          className="w-full px-5 py-3.5 bg-gray-50 hover:bg-gray-100/80 flex items-center justify-between text-left transition-colors"
+        >
+          <div className="flex items-center gap-2.5 flex-wrap">
+            <Users
+              className={`w-4 h-4 shrink-0 ${
+                duplicateGroups.length > 0 ? 'text-amber-600' : 'text-green-600'
+              }`}
+            />
+            <span className="text-sm font-bold text-gray-900">
+              Duplicate Employee Review ({duplicateGroups.length} flagged group{duplicateGroups.length === 1 ? '' : 's'})
+            </span>
+            {excludedRecordIds.size > 0 && (
+              <span className="text-xs font-semibold text-blue-700 tabular-nums">
+                · {excludedRecordIds.size} row{excludedRecordIds.size === 1 ? '' : 's'} marked excluded
+              </span>
+            )}
+          </div>
+          {showDuplicatesPanel ? (
+            <ChevronUp className="w-4 h-4 text-gray-500 shrink-0" />
+          ) : (
+            <ChevronDown className="w-4 h-4 text-gray-500 shrink-0" />
+          )}
+        </button>
+
+        {showDuplicatesPanel && (
+          <div className="p-5 border-t border-gray-200 bg-white">
+            {/* Duplicate Detection Controls */}
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-4 mb-4 border-b border-gray-100">
+              <div className="flex flex-wrap items-center gap-4 text-xs">
+                <label className="inline-flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={dupConfig.checkEmail}
+                    onChange={(e) =>
+                      onUpdateDupConfig({ ...dupConfig, checkEmail: e.target.checked })
+                    }
+                  />
+                  <span className="font-medium text-gray-700">Email:</span>
+                  <select
+                    value={dupConfig.emailColumnId || ''}
+                    onChange={(e) =>
+                      onUpdateDupConfig({
+                        ...dupConfig,
+                        emailColumnId: e.target.value || null,
+                        checkEmail: Boolean(e.target.value),
+                      })
+                    }
+                    className="border border-gray-300 rounded px-2 py-1 text-xs"
+                  >
+                    <option value="">None</option>
+                    {masterColumns.map((mc) => (
+                      <option key={mc.id} value={mc.id}>
+                        {mc.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="inline-flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={dupConfig.checkEmployeeId}
+                    onChange={(e) =>
+                      onUpdateDupConfig({ ...dupConfig, checkEmployeeId: e.target.checked })
+                    }
+                  />
+                  <span className="font-medium text-gray-700">ID:</span>
+                  <select
+                    value={dupConfig.employeeIdColumnId || ''}
+                    onChange={(e) =>
+                      onUpdateDupConfig({
+                        ...dupConfig,
+                        employeeIdColumnId: e.target.value || null,
+                        checkEmployeeId: Boolean(e.target.value),
+                      })
+                    }
+                    className="border border-gray-300 rounded px-2 py-1 text-xs"
+                  >
+                    <option value="">None</option>
+                    {masterColumns.map((mc) => (
+                      <option key={mc.id} value={mc.id}>
+                        {mc.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="inline-flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={dupConfig.checkFullName}
+                    onChange={(e) =>
+                      onUpdateDupConfig({ ...dupConfig, checkFullName: e.target.checked })
+                    }
+                  />
+                  <span className="font-medium text-gray-700">Full Name match</span>
+                </label>
+              </div>
+
+              {duplicateGroups.length > 0 && (
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={onExcludeExtraDuplicates}
+                    className="px-3 py-1.5 text-xs font-semibold text-amber-800 bg-amber-50 border border-amber-200 hover:bg-amber-100 rounded-md transition-colors whitespace-nowrap"
+                  >
+                    Keep First Copy Only
+                  </button>
+                  {excludedRecordIds.size > 0 && (
+                    <button
+                      type="button"
+                      onClick={onKeepAllRows}
+                      className="px-3 py-1.5 text-xs font-semibold text-gray-700 bg-white border border-gray-300 hover:bg-gray-50 rounded-md transition-colors whitespace-nowrap"
+                    >
+                      Restore All Rows
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {duplicateGroups.length === 0 ? (
+              <div className="py-4 text-center text-sm text-gray-500">
+                No potential duplicates found using the active detection rules.
+              </div>
+            ) : (
+              <div className="space-y-4 max-h-[360px] overflow-y-auto pr-1">
+                {duplicateGroups.map((group) => {
+                  const previewCols = masterColumns.slice(0, 6);
+                  return (
+                    <div
+                      key={group.groupId}
+                      className="border border-amber-200 rounded-lg overflow-hidden"
+                    >
+                      <div className="px-4 py-2 bg-amber-50/70 border-b border-amber-200 flex items-center justify-between gap-2 text-xs">
+                        <div>
+                          <span className="font-bold text-amber-900">{group.matchValue}</span>
+                          <span className="mx-2 text-amber-400">·</span>
+                          <span className="text-amber-800">{group.reasonLabel}</span>
+                          <span className="mx-2 text-amber-400">·</span>
+                          <span className="text-amber-800 tabular-nums">
+                            {group.records.length} occurrences
+                          </span>
+                        </div>
+                      </div>
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-left text-xs">
+                          <thead className="bg-gray-50 border-b border-gray-100">
+                            <tr>
+                              <th className="py-2 px-3 font-semibold text-gray-600 w-24">Include</th>
+                              <th className="py-2 px-3 font-semibold text-gray-600">Source File &amp; Row</th>
+                              {previewCols.map((col) => (
+                                <th key={col.id} className="py-2 px-3 font-semibold text-gray-600">
+                                  {col.name}
+                                </th>
+                              ))}
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-gray-100">
+                            {group.records.map((rec) => {
+                              const isExcluded = excludedRecordIds.has(rec.recordId);
+                              return (
+                                <tr
+                                  key={rec.recordId}
+                                  className={
+                                    isExcluded
+                                      ? 'bg-gray-50 text-gray-400 line-through'
+                                      : 'hover:bg-gray-50/80'
+                                  }
+                                >
+                                  <td className="py-2 px-3">
+                                    <label className="inline-flex items-center gap-2 cursor-pointer">
+                                      <input
+                                        type="checkbox"
+                                        checked={!isExcluded}
+                                        onChange={() => onToggleExcludeRecord(rec.recordId)}
+                                      />
+                                      <span className="no-underline text-[11px] font-medium text-gray-700">
+                                        {isExcluded ? 'Excluded' : 'Keep'}
+                                      </span>
+                                    </label>
+                                  </td>
+                                  <td className="py-2 px-3 font-medium text-gray-700 whitespace-nowrap">
+                                    {rec.fileName}{' '}
+                                    <span className="text-gray-400 font-mono tabular-nums">
+                                      (Row {rec.originalRowNumber})
+                                    </span>
+                                  </td>
+                                  {previewCols.map((col) => {
+                                    const val = rec.valuesByMasterId[col.id] || '';
+                                    const hasSpace = highlightSpaces && hasOuterWhitespace(val);
+                                    return (
+                                      <td
+                                        key={col.id}
+                                        className={`py-2 px-3 text-gray-600 max-w-[180px] truncate ${
+                                          hasSpace ? 'bg-amber-50/90' : ''
+                                        }`}
+                                        title={renderWhitespaceTooltip(val)}
+                                      >
+                                        <WhitespaceHighlightedValue
+                                          value={val}
+                                          highlight={highlightSpaces}
+                                        />
+                                      </td>
+                                    );
+                                  })}
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Leading / Trailing Whitespace Highlighter & Quick-Fix Bar */}
+      {originalWhitespaceCellCount > 0 && (
+        <div
+          className={`mb-6 px-5 py-3.5 rounded-xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+            trimOuterWhitespace
+              ? 'bg-green-50/70 border-green-200'
+              : 'bg-amber-50/70 border-amber-200'
+          }`}
+        >
+          <div className="flex items-start sm:items-center gap-2.5 text-xs">
+            {trimOuterWhitespace ? (
+              <CheckCircle2 className="w-4 h-4 text-green-600 shrink-0 mt-0.5 sm:mt-0" />
+            ) : (
+              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5 sm:mt-0" />
+            )}
+            <div>
+              {trimOuterWhitespace ? (
+                <p className="text-green-900">
+                  <strong>Fixed leading &amp; trailing spaces in {trimmedCellCount.toLocaleString()} cell{trimmedCellCount === 1 ? '' : 's'}.</strong>{' '}
+                  Only outer whitespace on text cells was trimmed — dates, numbers, and internal spaces remain untouched.
+                </p>
+              ) : (
+                <p className="text-amber-950">
+                  <strong className="tabular-nums">
+                    {activeWhitespaceSummary.cellCount.toLocaleString()} cell{activeWhitespaceSummary.cellCount === 1 ? '' : 's'} across{' '}
+                    {activeWhitespaceSummary.rowIds.size.toLocaleString()} row{activeWhitespaceSummary.rowIds.size === 1 ? '' : 's'}
+                  </strong>{' '}
+                  contain leading or trailing spaces (shown as <span className="bg-amber-300 text-amber-950 font-mono rounded-xs px-1">␣</span>). Values are kept verbatim unless you choose to fix them.
+                </p>
+              )}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {!trimOuterWhitespace ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setHighlightSpaces((v) => !v)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-amber-900 bg-white border border-amber-300 hover:bg-amber-50 rounded-lg transition-colors whitespace-nowrap"
+                >
+                  {highlightSpaces ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+                  {highlightSpaces ? 'Highlight: On' : 'Highlight: Off'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onToggleTrimOuterWhitespace(true);
+                    if (rowStatusFilter === 'whitespace') {
+                      setRowStatusFilter('all');
+                    }
+                    setExportSuccess(null);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg shadow-xs transition-colors whitespace-nowrap"
+                >
+                  <Wand2 className="w-3.5 h-3.5" />
+                  Fix All Leading/Trailing Spaces
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  onToggleTrimOuterWhitespace(false);
+                  setExportSuccess(null);
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-green-900 bg-white border border-green-300 hover:bg-green-50 rounded-lg transition-colors whitespace-nowrap"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                Undo Trim (Restore Verbatim)
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Combined Data Preview Table */}
+      <div className="mb-8">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 mb-3">
+          <div>
+            <h3 className="text-base font-bold text-gray-900">
+              Combined Data Preview{' '}
+              <span className="text-sm font-normal text-gray-500 tabular-nums">
+                ({filteredRows.length.toLocaleString()} shown)
+              </span>
+            </h3>
+            <p className="text-xs text-gray-500">
+              The "Source Origin" column below is shown for visual verification only — it is exported separately on Sheet 2 (Source Traceability).
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-gray-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => {
+                  setSearchQuery(e.target.value);
+                  setPage(1);
+                }}
+                placeholder="Search employees..."
+                className="pl-8 pr-3 py-1.5 text-xs border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 w-48"
+              />
+            </div>
+
+            <select
+              value={fileFilter}
+              onChange={(e) => {
+                setFileFilter(e.target.value);
+                setPage(1);
+              }}
+              className="text-xs border border-gray-300 rounded-lg px-2.5 py-1.5 bg-white text-gray-700 focus:outline-none focus:ring-2 focus:ring-blue-500 max-w-[200px]"
+            >
+              <option value="ALL">All Source Files ({validFiles.length})</option>
+              {validFiles.map((f) => (
+                <option key={f.id} value={f.id}>
+                  {f.fileName} ({f.rows.length})
+                </option>
+              ))}
+            </select>
+
+            <div className="inline-flex items-center gap-1 p-0.5 bg-gray-100 rounded-lg text-xs">
+              <button
+                type="button"
+                onClick={() => {
+                  setRowStatusFilter('all');
+                  setPage(1);
+                }}
+                className={`px-2.5 py-1 rounded-md font-medium transition-colors whitespace-nowrap ${
+                  rowStatusFilter === 'all' ? 'bg-white text-gray-900 shadow-xs' : 'text-gray-600'
+                }`}
+              >
+                All
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setRowStatusFilter('duplicates');
+                  setPage(1);
+                }}
+                className={`px-2.5 py-1 rounded-md font-medium transition-colors whitespace-nowrap ${
+                  rowStatusFilter === 'duplicates'
+                    ? 'bg-white text-amber-800 shadow-xs'
+                    : 'text-gray-600'
+                }`}
+              >
+                Duplicates ({duplicateRecordIdSet.size})
+              </button>
+              {activeWhitespaceSummary.rowIds.size > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRowStatusFilter('whitespace');
+                    setPage(1);
+                  }}
+                  className={`px-2.5 py-1 rounded-md font-medium transition-colors whitespace-nowrap ${
+                    rowStatusFilter === 'whitespace'
+                      ? 'bg-white text-amber-800 shadow-xs'
+                      : 'text-gray-600'
+                  }`}
+                >
+                  Spaces ({activeWhitespaceSummary.rowIds.size})
+                </button>
+              )}
+              {excludedRecordIds.size > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRowStatusFilter('excluded');
+                    setPage(1);
+                  }}
+                  className={`px-2.5 py-1 rounded-md font-medium transition-colors whitespace-nowrap ${
+                    rowStatusFilter === 'excluded'
+                      ? 'bg-white text-gray-900 shadow-xs'
+                      : 'text-gray-600'
+                  }`}
+                >
+                  Excluded ({excludedRecordIds.size})
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+
+        <div className="border border-gray-200 rounded-xl overflow-hidden">
+          <div className="max-h-[440px] overflow-auto">
+            <table className="w-full text-left text-xs border-collapse">
+              <thead className="bg-gray-50 sticky top-0 border-b border-gray-200 z-10">
+                <tr>
+                  <th className="py-2.5 px-3 font-semibold text-gray-500 w-12 text-right">#</th>
+                  <th className="py-2.5 px-3 font-semibold text-gray-600 bg-gray-100/70 border-r border-gray-200 whitespace-nowrap">
+                    Source Origin (Sheet 2)
+                  </th>
+                  {masterColumns.map((col) => (
+                    <th
+                      key={col.id}
+                      className="py-2.5 px-3 font-semibold text-gray-800 whitespace-nowrap"
+                    >
+                      {col.name || <span className="text-red-500 italic">Untitled</span>}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-gray-100">
+                {pageRows.map((row) => {
+                  const isExcluded = excludedRecordIds.has(row.recordId);
+                  const isDuplicate = duplicateRecordIdSet.has(row.recordId);
+                  const rowHasSpaces = activeWhitespaceSummary.rowIds.has(row.recordId);
+                  return (
+                    <tr
+                      key={row.recordId}
+                      className={
+                        isExcluded
+                          ? 'bg-gray-50 text-gray-400 line-through'
+                          : isDuplicate
+                            ? 'bg-amber-50/40 hover:bg-amber-50/70'
+                            : 'hover:bg-gray-50/80'
+                      }
+                    >
+                      <td className="py-2 px-3 text-right font-mono text-gray-400 tabular-nums">
+                        {row.mergedRowNumber}
+                      </td>
+                      <td className="py-2 px-3 bg-gray-50/50 border-r border-gray-200 whitespace-nowrap">
+                        <span className="text-gray-700 font-medium" title={row.fileName}>
+                          {row.fileName.length > 26
+                            ? `${row.fileName.slice(0, 24)}…`
+                            : row.fileName}
+                        </span>
+                        <span className="text-gray-400 font-mono tabular-nums ml-1.5">
+                          R{row.originalRowNumber}
+                        </span>
+                        {isDuplicate && !isExcluded && (
+                          <span className="ml-1.5 text-amber-700 font-semibold">· Dup</span>
+                        )}
+                        {highlightSpaces && rowHasSpaces && !isExcluded && (
+                          <span className="ml-1.5 text-amber-700 font-semibold">· Spaces</span>
+                        )}
+                      </td>
+                      {masterColumns.map((col) => {
+                        const val = row.valuesByMasterId[col.id] || '';
+                        const cellHasSpaces = highlightSpaces && hasOuterWhitespace(val);
+                        return (
+                          <td
+                            key={col.id}
+                            className={`py-2 px-3 text-gray-800 max-w-[240px] truncate ${
+                              cellHasSpaces ? 'bg-amber-100/70 ring-1 ring-inset ring-amber-300/80' : ''
+                            }`}
+                            title={renderWhitespaceTooltip(val)}
+                          >
+                            <WhitespaceHighlightedValue value={val} highlight={highlightSpaces} />
+                          </td>
+                        );
+                      })}
+                    </tr>
+                  );
+                })}
+                {pageRows.length === 0 && (
+                  <tr>
+                    <td
+                      colSpan={masterColumns.length + 2}
+                      className="py-10 text-center text-sm text-gray-400"
+                    >
+                      No employee rows match the current filter.
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+
+          {/* Pagination Footer */}
+          {totalPages > 1 && (
+            <div className="px-4 py-2.5 bg-gray-50 border-t border-gray-200 flex items-center justify-between text-xs text-gray-600">
+              <span className="tabular-nums">
+                Showing {((safePage - 1) * PAGE_SIZE + 1).toLocaleString()}–
+                {Math.min(safePage * PAGE_SIZE, filteredRows.length).toLocaleString()} of{' '}
+                {filteredRows.length.toLocaleString()} rows
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setPage((p) => Math.max(1, p - 1))}
+                  disabled={safePage <= 1}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 border border-gray-300 bg-white rounded hover:bg-gray-50 disabled:opacity-40 disabled:cursor-not-allowed"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                  Prev
+                </button>
+                <span className="tabular-nums font-medium">
+                  Page {safePage} of {totalPages}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                  disabled={safePage >= totalPages}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 border border-gray-300 bg-white rounded hover:bg-gray-50 disabled:opacity-40 disabled:cursor-not-allowed"
+                >
+                  Next
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Export Action Box */}
+      <div className="p-6 rounded-xl border border-blue-200 bg-blue-50/40">
+        <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4">
+          <div className="flex-1">
+            <div className="flex items-center gap-2 mb-1">
+              <FileSpreadsheet className="w-5 h-5 text-blue-600 shrink-0" />
+              <h3 className="text-base font-bold text-gray-900">Export Standardized Excel Workbook (.xlsx)</h3>
+            </div>
+            <p className="text-xs text-gray-600 mb-3">
+              Sheet 1 (<strong>Employees</strong>): {exportedRowCount.toLocaleString()} clean employee rows across {masterColumns.length} finalized columns.
+              <span className="mx-1.5 text-gray-300">·</span>
+              Sheet 2 (<strong>Source Traceability</strong>): Per-file mapping summary &amp; exact row-by-row source file lineage.
+            </p>
+            <div className="flex items-center gap-2 max-w-md">
+              <label htmlFor="export-filename" className="text-xs font-semibold text-gray-700 whitespace-nowrap">
+                File name:
+              </label>
+              <div className="flex items-center flex-1">
+                <input
+                  id="export-filename"
+                  type="text"
+                  value={outputFileName}
+                  onChange={(e) => setOutputFileName(e.target.value)}
+                  className="flex-1 px-3 py-1.5 text-sm border border-gray-300 rounded-l-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+                />
+                <span className="px-3 py-1.5 text-sm font-mono text-gray-600 bg-gray-100 border border-l-0 border-gray-300 rounded-r-lg">
+                  .xlsx
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={handleExportClick}
+            disabled={headerValidation.hasErrors || exportedRowCount === 0 || isExporting}
+            className="inline-flex items-center justify-center gap-2 bg-blue-600 text-white px-7 py-3 rounded-lg font-bold text-sm hover:bg-blue-700 disabled:bg-gray-300 disabled:text-gray-500 disabled:cursor-not-allowed shadow-sm transition-colors whitespace-nowrap shrink-0"
+          >
+            <Download className="w-4 h-4" />
+            {isExporting ? 'Generating Excel...' : 'Download Excel (.xlsx)'}
+          </button>
+        </div>
+
+        {headerValidation.hasErrors && (
+          <div className="mt-3 text-xs text-red-700 font-medium flex items-center gap-1.5">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span>Fix empty or duplicate output column names before exporting.</span>
+          </div>
+        )}
+
+        {exportSuccess && (
+          <div className="mt-4 p-3 rounded-lg bg-green-50 border border-green-200 text-xs text-green-800 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4 text-green-600 shrink-0" />
+              <span>
+                Exported <strong>{exportSuccess.downloadedName}</strong> locally with{' '}
+                <strong className="tabular-nums">{exportSuccess.count.toLocaleString()}</strong> standardized employee rows + Source Traceability sheet.
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={onStartOver}
+              className="font-semibold text-green-800 hover:text-green-950 underline whitespace-nowrap"
+            >
+              Merge New Batch
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* Bottom Navigation */}
+      <div className="mt-8 pt-6 border-t border-gray-100 flex items-center justify-between gap-4">
+        <button
+          type="button"
+          onClick={onBack}
+          className="inline-flex items-center gap-2 text-gray-700 bg-white border border-gray-300 hover:bg-gray-50 font-medium rounded-lg text-sm px-5 py-2.5 transition-colors whitespace-nowrap"
+        >
+          <ArrowLeft className="w-4 h-4" />
+          Back to Outlier Mapping
+        </button>
+
+        <button
+          type="button"
+          onClick={onStartOver}
+          className="text-xs font-medium text-gray-500 hover:text-gray-800 underline transition-colors whitespace-nowrap"
+        >
+          Start Over with New Files
+        </button>
+      </div>
+    </div>
+  );
+};
