@@ -2,6 +2,7 @@ import * as XLSX from 'xlsx-js-style';
 import JSZip from 'jszip';
 import {
   IGNORE_COLUMN_TARGET,
+  type CellEditOverride,
   type DuplicateDetectionConfig,
   type DuplicateGroup,
   type EmployeeRowRecord,
@@ -361,6 +362,94 @@ export const trimOuterWhitespaceInMergedRows = (
 
   return { rows: cleanedRows, trimmedCellCount };
 };
+
+/**
+ * Applies inline user cell edits strictly locked to each employee's immutable identity
+ * (recordId + fileId + originalRowNumber + masterColId). Edits are stored verbatim as
+ * string cells with zero date/number reformatting, and mismatched overrides are ignored.
+ */
+export const applyCellEditsToMergedRows = (
+  rows: MergedRowWithLineage[],
+  masterColumns: MasterColumn[],
+  cellEditsByRecordId: Readonly<Record<string, Readonly<Record<string, CellEditOverride>>>>
+): {
+  rows: MergedRowWithLineage[];
+  appliedEditCount: number;
+  editedCellKeys: Set<string>;
+  originalValueByEditedKey: Map<string, string>;
+} => {
+  const editedCellKeys = new Set<string>();
+  const originalValueByEditedKey = new Map<string, string>();
+
+  if (Object.keys(cellEditsByRecordId).length === 0) {
+    return { rows, appliedEditCount: 0, editedCellKeys, originalValueByEditedKey };
+  }
+
+  let appliedEditCount = 0;
+
+  const updatedRows = rows.map((row) => {
+    const recordEdits = cellEditsByRecordId[row.recordId];
+    if (!recordEdits) return row;
+
+    let rowChanged = false;
+    const nextValues: Record<string, string> = { ...row.valuesByMasterId };
+    const nextRawCells: Record<string, RawCellValue | null> = { ...row.rawCellsByMasterId };
+
+    for (const col of masterColumns) {
+      const override = recordEdits[col.id];
+      if (!override) continue;
+
+      // Strict 4-part row-identity lock: never allow an override to apply to a different row/file/column
+      if (
+        override.recordId !== row.recordId ||
+        override.fileId !== row.fileId ||
+        override.originalRowNumber !== row.originalRowNumber ||
+        override.masterColId !== col.id
+      ) {
+        continue;
+      }
+
+      const originalDisplay = row.valuesByMasterId[col.id] ?? '';
+      const editedVal = override.value;
+
+      if (editedVal === originalDisplay) {
+        continue;
+      }
+
+      rowChanged = true;
+      appliedEditCount += 1;
+      const cellKey = `${row.recordId}::${col.id}`;
+      editedCellKeys.add(cellKey);
+      originalValueByEditedKey.set(cellKey, originalDisplay);
+
+      nextValues[col.id] = editedVal;
+      nextRawCells[col.id] =
+        editedVal === ''
+          ? null
+          : Object.freeze({
+              t: 's',
+              v: editedVal,
+              w: editedVal,
+            });
+    }
+
+    if (!rowChanged) return row;
+
+    return Object.freeze({
+      ...row,
+      valuesByMasterId: Object.freeze(nextValues),
+      rawCellsByMasterId: Object.freeze(nextRawCells),
+    });
+  });
+
+  return {
+    rows: updatedRows,
+    appliedEditCount,
+    editedCellKeys,
+    originalValueByEditedKey,
+  };
+};
+
 
 /**
  * Detects the most likely CSV delimiter (comma, semicolon, or tab) on the header line,

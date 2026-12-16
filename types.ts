@@ -159,3 +159,20 @@ export interface DuplicateGroup {
   matchValue: string;
   records: MergedRowWithLineage[];
 }
+
+/**
+ * Strictly locks any inline cell edit to an immutable source record identity
+ * (recordId + fileId + originalRowNumber) and MasterColumn.id so edits can
+ * never drift or apply to another employee row.
+ */
+export interface CellEditTarget {
+  readonly recordId: string;
+  readonly fileId: string;
+  readonly originalRowNumber: number;
+  readonly masterColId: string;
+}
+
+export interface CellEditOverride extends CellEditTarget {
+  readonly value: string;
+}
+

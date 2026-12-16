@@ -3,6 +3,8 @@ import { Check, Info } from 'lucide-react';
 import {
   IGNORE_COLUMN_TARGET,
   type AppStep,
+  type CellEditOverride,
+  type CellEditTarget,
   type DuplicateDetectionConfig,
   type FileAlignmentSummary,
   type FileColumnMapping,
@@ -12,6 +14,7 @@ import {
 } from './types';
 import {
   analyzeMergedOuterWhitespace,
+  applyCellEditsToMergedRows,
   classifyFileAlignment,
   createLocalId,
   createMasterColumnsFromHeaders,
@@ -167,6 +170,9 @@ const App: React.FC = () => {
   });
   const [excludedRecordIds, setExcludedRecordIds] = useState<Set<string>>(new Set());
   const [trimOuterWhitespace, setTrimOuterWhitespace] = useState<boolean>(false);
+  const [cellEditsByRecordId, setCellEditsByRecordId] = useState<
+    Record<string, Record<string, CellEditOverride>>
+  >({});
 
   const validFiles = useMemo(
     () => files.filter((f) => !f.parseError && f.columns.length > 0),
@@ -212,18 +218,29 @@ const App: React.FC = () => {
     return mergeRowsStrictly(validFiles, masterColumns, mappings, alignments);
   }, [validFiles, masterColumns, mappings, alignments]);
 
+  // Apply inline user edits strictly verified by (recordId + fileId + originalRowNumber + masterColId)
+  const {
+    rows: editedMergedRows,
+    appliedEditCount: editedCellCount,
+    editedCellKeys,
+    originalValueByEditedKey,
+  } = useMemo(
+    () => applyCellEditsToMergedRows(rawMergedRows, masterColumns, cellEditsByRecordId),
+    [rawMergedRows, masterColumns, cellEditsByRecordId]
+  );
+
   const rawWhitespaceSummary = useMemo(
-    () => analyzeMergedOuterWhitespace(rawMergedRows, masterColumns),
-    [rawMergedRows, masterColumns]
+    () => analyzeMergedOuterWhitespace(editedMergedRows, masterColumns),
+    [editedMergedRows, masterColumns]
   );
 
   // Only trim leading/trailing spaces if the user explicitly clicked the quick-fix button
   const { rows: mergedRows, trimmedCellCount } = useMemo(() => {
     if (!trimOuterWhitespace) {
-      return { rows: rawMergedRows, trimmedCellCount: 0 };
+      return { rows: editedMergedRows, trimmedCellCount: 0 };
     }
-    return trimOuterWhitespaceInMergedRows(rawMergedRows, masterColumns);
-  }, [rawMergedRows, masterColumns, trimOuterWhitespace]);
+    return trimOuterWhitespaceInMergedRows(editedMergedRows, masterColumns);
+  }, [editedMergedRows, masterColumns, trimOuterWhitespace]);
 
   const duplicateGroups = useMemo(
     () => detectDuplicateGroups(mergedRows, masterColumns, dupConfig),
@@ -263,6 +280,7 @@ const App: React.FC = () => {
     setMappings({});
     setExcludedRecordIds(new Set());
     setTrimOuterWhitespace(false);
+    setCellEditsByRecordId({});
     setIsParsing(false);
     setParseProgress(null);
   }, []);
@@ -281,6 +299,21 @@ const App: React.FC = () => {
       });
       return next;
     });
+    setCellEditsByRecordId((prev) => {
+      let changed = false;
+      const next: Record<string, Record<string, CellEditOverride>> = {};
+      for (const [recId, colEdits] of Object.entries(prev) as [
+        string,
+        Record<string, CellEditOverride>,
+      ][]) {
+        if (recId.startsWith(`${fileId}_row_`)) {
+          changed = true;
+          continue;
+        }
+        next[recId] = colEdits;
+      }
+      return changed ? next : prev;
+    });
   }, []);
 
   const handleClearAll = useCallback(() => {
@@ -291,6 +324,7 @@ const App: React.FC = () => {
     setMappings({});
     setExcludedRecordIds(new Set());
     setTrimOuterWhitespace(false);
+    setCellEditsByRecordId({});
     setMaxReachedStep(0);
     setCurrentStep('upload');
   }, []);
@@ -321,6 +355,7 @@ const App: React.FC = () => {
       setHasCustomizedMaster(true);
       setMappings(syncMappingsForFiles(files, nextCols, {}, false));
       setExcludedRecordIds(new Set());
+      setCellEditsByRecordId({});
     },
     [files, syncMappingsForFiles]
   );
@@ -333,6 +368,7 @@ const App: React.FC = () => {
       setHasCustomizedMaster(true);
       setMappings(syncMappingsForFiles(files, nextCols, {}, false));
       setExcludedRecordIds(new Set());
+      setCellEditsByRecordId({});
     },
     [files, syncMappingsForFiles]
   );
@@ -387,6 +423,26 @@ const App: React.FC = () => {
         return updated;
       });
       return next;
+    });
+    setCellEditsByRecordId((prev) => {
+      let changed = false;
+      const next: Record<string, Record<string, CellEditOverride>> = {};
+      for (const [recId, colEdits] of Object.entries(prev) as [
+        string,
+        Record<string, CellEditOverride>,
+      ][]) {
+        if (id in colEdits) {
+          changed = true;
+          const remaining = { ...colEdits };
+          delete remaining[id];
+          if (Object.keys(remaining).length > 0) {
+            next[recId] = remaining;
+          }
+        } else {
+          next[recId] = colEdits;
+        }
+      }
+      return changed ? next : prev;
     });
     setHasCustomizedMaster(true);
   }, []);
@@ -589,6 +645,64 @@ const App: React.FC = () => {
     setExcludedRecordIds(new Set());
   }, []);
 
+  // Strictly verified row-locked inline cell edit handler
+  const handleEditCellValue = useCallback(
+    (target: CellEditTarget, nextValue: string) => {
+      // Defensive identity lock: verify the exact target row & column exist before recording any edit
+      const baseRow = rawMergedRows.find(
+        (r) =>
+          r.recordId === target.recordId &&
+          r.fileId === target.fileId &&
+          r.originalRowNumber === target.originalRowNumber
+      );
+      if (!baseRow) return;
+      if (!masterColumns.some((c) => c.id === target.masterColId)) return;
+
+      const originalDisplay = baseRow.valuesByMasterId[target.masterColId] ?? '';
+
+      setCellEditsByRecordId((prev) => {
+        const existingRecordEdits = prev[target.recordId];
+
+        // If edited back to the exact original value, remove override to restore untouched RawCellValue
+        if (nextValue === originalDisplay) {
+          if (!existingRecordEdits || !(target.masterColId in existingRecordEdits)) {
+            return prev;
+          }
+          const nextRecordEdits = { ...existingRecordEdits };
+          delete nextRecordEdits[target.masterColId];
+          const nextAll = { ...prev };
+          if (Object.keys(nextRecordEdits).length === 0) {
+            delete nextAll[target.recordId];
+          } else {
+            nextAll[target.recordId] = nextRecordEdits;
+          }
+          return nextAll;
+        }
+
+        const override: CellEditOverride = Object.freeze({
+          recordId: baseRow.recordId,
+          fileId: baseRow.fileId,
+          originalRowNumber: baseRow.originalRowNumber,
+          masterColId: target.masterColId,
+          value: nextValue,
+        });
+
+        return {
+          ...prev,
+          [baseRow.recordId]: {
+            ...(existingRecordEdits || {}),
+            [target.masterColId]: override,
+          },
+        };
+      });
+    },
+    [rawMergedRows, masterColumns]
+  );
+
+  const handleRevertAllCellEdits = useCallback(() => {
+    setCellEditsByRecordId({});
+  }, []);
+
   const handleExportXlsx = useCallback(
     async (outputFileName: string) => {
       return exportMergedWorkbookXlsx({
@@ -723,6 +837,11 @@ const App: React.FC = () => {
               trimOuterWhitespace={trimOuterWhitespace}
               originalWhitespaceCellCount={rawWhitespaceSummary.cellCount}
               trimmedCellCount={trimmedCellCount}
+              editedCellCount={editedCellCount}
+              editedCellKeys={editedCellKeys}
+              originalValueByEditedKey={originalValueByEditedKey}
+              onEditCellValue={handleEditCellValue}
+              onRevertAllCellEdits={handleRevertAllCellEdits}
               onToggleTrimOuterWhitespace={setTrimOuterWhitespace}
               onUpdateDupConfig={setDupConfig}
               onToggleExcludeRecord={handleToggleExcludeRecord}

@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useRef } from 'react';
 import {
   ArrowLeft,
   Download,
@@ -19,6 +19,7 @@ import {
   EyeOff,
 } from 'lucide-react';
 import type {
+  CellEditTarget,
   DuplicateDetectionConfig,
   DuplicateGroup,
   FileAlignmentSummary,
@@ -47,6 +48,11 @@ interface ReviewExportStepProps {
   trimOuterWhitespace: boolean;
   originalWhitespaceCellCount: number;
   trimmedCellCount: number;
+  editedCellCount: number;
+  editedCellKeys: Set<string>;
+  originalValueByEditedKey: Map<string, string>;
+  onEditCellValue: (target: CellEditTarget, nextValue: string) => void;
+  onRevertAllCellEdits: () => void;
   onToggleTrimOuterWhitespace: (enabled: boolean) => void;
   onUpdateDupConfig: (next: DuplicateDetectionConfig) => void;
   onToggleExcludeRecord: (recordId: string) => void;
@@ -202,6 +208,181 @@ const WhitespaceHighlightedValue: React.FC<{ value: string; highlight: boolean }
   );
 };
 
+interface EditableDataCellProps {
+  recordId: string;
+  fileId: string;
+  originalRowNumber: number;
+  masterColId: string;
+  columnName: string;
+  value: string;
+  isEdited: boolean;
+  originalValue?: string;
+  highlightSpaces: boolean;
+  isDupErrorCell: boolean;
+  dupLabels?: string[];
+  variant: 'duplicate' | 'master';
+  onCommitEdit: (target: CellEditTarget, nextValue: string) => void;
+}
+
+/**
+ * Self-contained, strictly row-locked inline editable cell.
+ * Captures the immutable (recordId, fileId, originalRowNumber, masterColId) identity
+ * when editing begins and verifies it on commit so edits can never leak to another row.
+ */
+const EditableDataCell: React.FC<EditableDataCellProps> = ({
+  recordId,
+  fileId,
+  originalRowNumber,
+  masterColId,
+  columnName,
+  value,
+  isEdited,
+  originalValue,
+  highlightSpaces,
+  isDupErrorCell,
+  dupLabels,
+  variant,
+  onCommitEdit,
+}) => {
+  const [isEditing, setIsEditing] = useState(false);
+  const [draft, setDraft] = useState(value);
+  const draftRef = useRef(value);
+  const finishedRef = useRef(false);
+  const editSessionRef = useRef<(CellEditTarget & { initialValue: string }) | null>(null);
+
+  const startEditing = () => {
+    if (isEditing) return;
+    editSessionRef.current = {
+      recordId,
+      fileId,
+      originalRowNumber,
+      masterColId,
+      initialValue: value,
+    };
+    finishedRef.current = false;
+    draftRef.current = value;
+    setDraft(value);
+    setIsEditing(true);
+  };
+
+  const commitEdit = () => {
+    if (finishedRef.current) return;
+    finishedRef.current = true;
+    const session = editSessionRef.current;
+    editSessionRef.current = null;
+    setIsEditing(false);
+
+    if (!session) return;
+    if (
+      session.recordId !== recordId ||
+      session.fileId !== fileId ||
+      session.originalRowNumber !== originalRowNumber ||
+      session.masterColId !== masterColId
+    ) {
+      return;
+    }
+
+    const finalValue = draftRef.current;
+    if (finalValue !== session.initialValue) {
+      onCommitEdit(
+        {
+          recordId: session.recordId,
+          fileId: session.fileId,
+          originalRowNumber: session.originalRowNumber,
+          masterColId: session.masterColId,
+        },
+        finalValue
+      );
+    }
+  };
+
+  const cancelEdit = () => {
+    if (finishedRef.current) return;
+    finishedRef.current = true;
+    editSessionRef.current = null;
+    setIsEditing(false);
+  };
+
+  const cellHasSpaces = highlightSpaces && hasOuterWhitespace(value);
+  const maxWidthClass = variant === 'duplicate' ? 'max-w-[200px]' : 'max-w-[240px]';
+
+  let cellColorClass = '';
+  if (variant === 'duplicate') {
+    cellColorClass = isDupErrorCell
+      ? 'bg-red-50/90 text-red-900 font-semibold'
+      : cellHasSpaces
+        ? 'bg-amber-50/90 text-gray-600'
+        : isEdited
+          ? 'bg-blue-50/60 text-gray-900'
+          : 'text-gray-600';
+  } else {
+    cellColorClass = isDupErrorCell
+      ? 'bg-red-100/80 text-red-900 font-semibold ring-1 ring-inset ring-red-300/80'
+      : cellHasSpaces
+        ? 'bg-amber-100/70 ring-1 ring-inset ring-amber-300/80 text-gray-800'
+        : isEdited
+          ? 'bg-blue-50/60 text-gray-900'
+          : 'text-gray-800';
+  }
+
+  const editedAccentClass = isEdited ? 'border-l-2 border-l-blue-500' : '';
+
+  const tooltipParts: string[] = [];
+  if (isDupErrorCell && dupLabels && dupLabels.length > 0) {
+    tooltipParts.push(dupLabels.join(', '));
+  }
+  const valueDesc = renderWhitespaceTooltip(value);
+  if (valueDesc) tooltipParts.push(valueDesc);
+  if (isEdited) {
+    tooltipParts.push(`Edited (original: "${originalValue ?? ''}")`);
+  }
+  tooltipParts.push('Click to edit');
+  const fullTooltip = tooltipParts.join(' — ');
+
+  if (isEditing) {
+    return (
+      <td
+        className="py-1 px-1.5 align-middle min-w-[150px] bg-blue-50/40"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <input
+          key={`${recordId}::${masterColId}`}
+          type="text"
+          autoFocus
+          value={draft}
+          aria-label={`Edit ${columnName} for Row ${originalRowNumber}`}
+          onChange={(e) => {
+            draftRef.current = e.target.value;
+            setDraft(e.target.value);
+          }}
+          onBlur={commitEdit}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              commitEdit();
+            } else if (e.key === 'Escape') {
+              e.preventDefault();
+              cancelEdit();
+            }
+          }}
+          onClick={(e) => e.stopPropagation()}
+          className="w-full min-w-[135px] px-2 py-1 text-xs font-normal text-gray-900 bg-white border-2 border-blue-600 rounded shadow-xs focus:outline-none no-underline"
+        />
+      </td>
+    );
+  }
+
+  return (
+    <td
+      onClick={startEditing}
+      className={`py-2 px-3 ${maxWidthClass} truncate cursor-text transition-shadow hover:ring-1 hover:ring-inset hover:ring-blue-400/80 ${cellColorClass} ${editedAccentClass}`}
+      title={fullTooltip}
+    >
+      <WhitespaceHighlightedValue value={value} highlight={highlightSpaces} />
+    </td>
+  );
+};
+
 export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
   files,
   masterColumns,
@@ -212,6 +393,11 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
   trimOuterWhitespace,
   originalWhitespaceCellCount,
   trimmedCellCount,
+  editedCellCount,
+  editedCellKeys,
+  originalValueByEditedKey,
+  onEditCellValue,
+  onRevertAllCellEdits,
   onToggleTrimOuterWhitespace,
   onUpdateDupConfig,
   onToggleExcludeRecord,
@@ -669,7 +855,7 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
                     Fields to Check for Duplicates
                   </h4>
                   <p className="text-xs text-gray-500 mt-0.5">
-                    Select any columns besides Email (e.g. S.ID, Payroll ID, Phone) to flag matching values across or within files.
+                    Select any columns besides Email (e.g. S.ID, Payroll ID, Phone) to flag matching values across or within files. Click any cell in a duplicate row below to edit it directly and refresh duplicate status across all tables.
                   </p>
                 </div>
 
@@ -930,7 +1116,7 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
                               const isExcluded = excludedRecordIds.has(rec.recordId);
                               return (
                                 <tr
-                                  key={rec.recordId}
+                                  key={`${group.groupId}::${rec.recordId}`}
                                   className={
                                     isExcluded
                                       ? 'bg-gray-50 text-gray-400 line-through'
@@ -965,24 +1151,28 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
                                   {previewCols.map((col) => {
                                     const val = rec.valuesByMasterId[col.id] || '';
                                     const isErrorCol = groupColIdSet.has(col.id);
-                                    const hasSpace = highlightSpaces && hasOuterWhitespace(val);
+                                    const cellKey = `${rec.recordId}::${col.id}`;
+                                    const isEdited = editedCellKeys.has(cellKey);
                                     return (
-                                      <td
-                                        key={col.id}
-                                        className={`py-2 px-3 max-w-[200px] truncate ${
-                                          isErrorCol
-                                            ? 'bg-red-50/90 text-red-900 font-semibold'
-                                            : hasSpace
-                                              ? 'bg-amber-50/90 text-gray-600'
-                                              : 'text-gray-600'
-                                        }`}
-                                        title={renderWhitespaceTooltip(val)}
-                                      >
-                                        <WhitespaceHighlightedValue
-                                          value={val}
-                                          highlight={highlightSpaces}
-                                        />
-                                      </td>
+                                      <EditableDataCell
+                                        key={`${group.groupId}::${rec.recordId}::${col.id}`}
+                                        recordId={rec.recordId}
+                                        fileId={rec.fileId}
+                                        originalRowNumber={rec.originalRowNumber}
+                                        masterColId={col.id}
+                                        columnName={col.name}
+                                        value={val}
+                                        isEdited={isEdited}
+                                        originalValue={originalValueByEditedKey.get(cellKey)}
+                                        highlightSpaces={highlightSpaces}
+                                        isDupErrorCell={isErrorCol}
+                                        dupLabels={isErrorCol ? [group.reasonLabel] : undefined}
+                                        variant="duplicate"
+                                        onCommitEdit={(target, nextVal) => {
+                                          onEditCellValue(target, nextVal);
+                                          setExportSuccess(null);
+                                        }}
+                                      />
                                     );
                                   })}
                                 </tr>
@@ -1105,9 +1295,28 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
             </h3>
             <p className="text-xs text-gray-500">
               {effectiveRowStatusFilter === 'excluded'
-                ? 'These deselected employees will NOT appear in Sheet 1 (Employees). They are exported to the separate "Excluded Employees" sheet with full row details and highlighted duplicate errors. Re-check any row to move it back.'
-                : 'Only included employees appear here and in Sheet 1 (Employees). Uncheck any row to immediately exclude it and move it to the separate "Excluded Employees" sheet.'}
+                ? 'These deselected employees will NOT appear in Sheet 1 (Employees). Click any cell to edit directly, or re-check any row to move it back.'
+                : 'Only included employees appear here and in Sheet 1 (Employees). Click any cell to edit directly (Enter or click outside to save, Esc to cancel) — edits stay strictly locked to that employee row and refresh duplicates automatically.'}
             </p>
+            {editedCellCount > 0 && (
+              <div className="mt-2 inline-flex items-center gap-2 px-2.5 py-1 rounded-md bg-blue-50 border border-blue-200 text-xs text-blue-900">
+                <Pencil className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                <span className="font-medium tabular-nums">
+                  {editedCellCount.toLocaleString()} cell{editedCellCount === 1 ? '' : 's'} edited inline
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onRevertAllCellEdits();
+                    setExportSuccess(null);
+                  }}
+                  className="inline-flex items-center gap-1 ml-1 font-semibold text-blue-700 hover:text-blue-900 underline"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  Undo All Edits
+                </button>
+              </div>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
@@ -1319,26 +1528,29 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
                       </td>
                       {masterColumns.map((col) => {
                         const val = row.valuesByMasterId[col.id] || '';
-                        const cellHasSpaces = highlightSpaces && hasOuterWhitespace(val);
                         const isDupErrorCell = Boolean(dupInfo?.errorColIds.has(col.id));
+                        const cellKey = `${row.recordId}::${col.id}`;
+                        const isEdited = editedCellKeys.has(cellKey);
                         return (
-                          <td
-                            key={col.id}
-                            className={`py-2 px-3 max-w-[240px] truncate text-gray-800 ${
-                              isDupErrorCell
-                                ? 'bg-red-100/80 text-red-900 font-semibold ring-1 ring-inset ring-red-300/80'
-                                : cellHasSpaces
-                                  ? 'bg-amber-100/70 ring-1 ring-inset ring-amber-300/80'
-                                  : ''
-                            }`}
-                            title={
-                              isDupErrorCell
-                                ? `${dupInfo!.labels.join(', ')} — ${renderWhitespaceTooltip(val)}`
-                                : renderWhitespaceTooltip(val)
-                            }
-                          >
-                            <WhitespaceHighlightedValue value={val} highlight={highlightSpaces} />
-                          </td>
+                          <EditableDataCell
+                            key={`${row.recordId}::${col.id}`}
+                            recordId={row.recordId}
+                            fileId={row.fileId}
+                            originalRowNumber={row.originalRowNumber}
+                            masterColId={col.id}
+                            columnName={col.name}
+                            value={val}
+                            isEdited={isEdited}
+                            originalValue={originalValueByEditedKey.get(cellKey)}
+                            highlightSpaces={highlightSpaces}
+                            isDupErrorCell={isDupErrorCell}
+                            dupLabels={dupInfo?.labels}
+                            variant="master"
+                            onCommitEdit={(target, nextVal) => {
+                              onEditCellValue(target, nextVal);
+                              setExportSuccess(null);
+                            }}
+                          />
                         );
                       })}
                     </tr>

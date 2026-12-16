@@ -254,10 +254,10 @@ export const OutlierMappingStep: React.FC<OutlierMappingStepProps> = ({
         key: 'auto',
         label: 'Auto-matched',
         count: statusCounts.auto,
-        activeClass: 'bg-orange-700 text-white border-orange-700',
+        activeClass: 'bg-yellow-700 text-white border-yellow-700',
         inactiveClass:
           statusCounts.auto > 0
-            ? 'bg-orange-50/70 text-orange-800 border-orange-200 hover:bg-orange-50'
+            ? 'bg-yellow-50 text-yellow-800 border-yellow-300 hover:bg-yellow-100/70'
             : 'bg-white text-gray-500 border-gray-200 hover:bg-gray-50',
       },
       {
@@ -435,7 +435,7 @@ export const OutlierMappingStep: React.FC<OutlierMappingStepProps> = ({
                           : matchKind === 'exact'
                             ? 'border-green-300 bg-green-50/50 text-gray-900 focus:ring-green-500'
                             : matchKind === 'auto'
-                              ? 'border-orange-400 bg-orange-50/70 text-orange-950 focus:ring-orange-400'
+                              ? 'border-yellow-500 bg-yellow-50/80 text-yellow-950 focus:ring-yellow-500'
                               : 'border-blue-400 bg-blue-50/60 text-gray-900 focus:ring-blue-500';
 
                     return (
@@ -514,7 +514,7 @@ export const OutlierMappingStep: React.FC<OutlierMappingStepProps> = ({
                           ) : matchKind === 'exact' ? (
                             <span className="text-green-700 font-semibold">Exact match</span>
                           ) : matchKind === 'auto' ? (
-                            <span className="text-orange-700 font-semibold">Auto-matched</span>
+                            <span className="text-yellow-700 font-semibold">Auto-matched</span>
                           ) : (
                             <span className="text-blue-700 font-semibold">Mapped manually</span>
                           )}
@@ -809,7 +809,7 @@ export const OutlierMappingStep: React.FC<OutlierMappingStepProps> = ({
                           </td>
                           <td className="py-2.5 px-4 text-xs">
                             {isReordered ? (
-                              <span className="text-orange-700 font-semibold">
+                              <span className="text-yellow-700 font-semibold">
                                 Reordered columns (Auto-aligned to master)
                               </span>
                             ) : (
