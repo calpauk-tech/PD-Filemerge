@@ -15,10 +15,12 @@ import {
   ShieldCheck,
   Wand2,
   RotateCcw,
+  RefreshCw,
   Eye,
   EyeOff,
 } from 'lucide-react';
 import type {
+  CellEditOverride,
   CellEditTarget,
   DuplicateDetectionConfig,
   DuplicateGroup,
@@ -52,6 +54,7 @@ interface ReviewExportStepProps {
   editedCellKeys: Set<string>;
   originalValueByEditedKey: Map<string, string>;
   onEditCellValue: (target: CellEditTarget, nextValue: string) => void;
+  onCommitBatchCellEdits: (edits: CellEditOverride[]) => void;
   onRevertAllCellEdits: () => void;
   onToggleTrimOuterWhitespace: (enabled: boolean) => void;
   onUpdateDupConfig: (next: DuplicateDetectionConfig) => void;
@@ -216,12 +219,14 @@ interface EditableDataCellProps {
   columnName: string;
   value: string;
   isEdited: boolean;
+  isPending?: boolean;
   originalValue?: string;
   highlightSpaces: boolean;
   isDupErrorCell: boolean;
   dupLabels?: string[];
   variant: 'duplicate' | 'master';
   onCommitEdit: (target: CellEditTarget, nextValue: string) => void;
+  onLiveDirtyChange?: (isDirty: boolean) => void;
 }
 
 /**
@@ -237,12 +242,14 @@ const EditableDataCell: React.FC<EditableDataCellProps> = ({
   columnName,
   value,
   isEdited,
+  isPending = false,
   originalValue,
   highlightSpaces,
   isDupErrorCell,
   dupLabels,
   variant,
   onCommitEdit,
+  onLiveDirtyChange,
 }) => {
   const [isEditing, setIsEditing] = useState(false);
   const [draft, setDraft] = useState(value);
@@ -263,6 +270,7 @@ const EditableDataCell: React.FC<EditableDataCellProps> = ({
     draftRef.current = value;
     setDraft(value);
     setIsEditing(true);
+    onLiveDirtyChange?.(false);
   };
 
   const commitEdit = () => {
@@ -271,6 +279,7 @@ const EditableDataCell: React.FC<EditableDataCellProps> = ({
     const session = editSessionRef.current;
     editSessionRef.current = null;
     setIsEditing(false);
+    onLiveDirtyChange?.(false);
 
     if (!session) return;
     if (
@@ -301,6 +310,7 @@ const EditableDataCell: React.FC<EditableDataCellProps> = ({
     finishedRef.current = true;
     editSessionRef.current = null;
     setIsEditing(false);
+    onLiveDirtyChange?.(false);
   };
 
   const cellHasSpaces = highlightSpaces && hasOuterWhitespace(value);
@@ -308,13 +318,15 @@ const EditableDataCell: React.FC<EditableDataCellProps> = ({
 
   let cellColorClass = '';
   if (variant === 'duplicate') {
-    cellColorClass = isDupErrorCell
-      ? 'bg-red-50/90 text-red-900 font-semibold'
-      : cellHasSpaces
-        ? 'bg-amber-50/90 text-gray-600'
-        : isEdited
-          ? 'bg-blue-50/60 text-gray-900'
-          : 'text-gray-600';
+    cellColorClass = isPending
+      ? 'bg-blue-100/80 text-blue-950 font-semibold ring-1 ring-inset ring-blue-400/70'
+      : isDupErrorCell
+        ? 'bg-red-50/90 text-red-900 font-semibold'
+        : cellHasSpaces
+          ? 'bg-amber-50/90 text-gray-600'
+          : isEdited
+            ? 'bg-blue-50/60 text-gray-900'
+            : 'text-gray-600';
   } else {
     cellColorClass = isDupErrorCell
       ? 'bg-red-100/80 text-red-900 font-semibold ring-1 ring-inset ring-red-300/80'
@@ -325,15 +337,22 @@ const EditableDataCell: React.FC<EditableDataCellProps> = ({
           : 'text-gray-800';
   }
 
-  const editedAccentClass = isEdited ? 'border-l-2 border-l-blue-500' : '';
+  const editedAccentClass = isPending
+    ? 'border-l-2 border-l-blue-600'
+    : isEdited
+      ? 'border-l-2 border-l-blue-500'
+      : '';
 
   const tooltipParts: string[] = [];
+  if (isPending) {
+    tooltipParts.push('Pending change — click Re-validate to apply');
+  }
   if (isDupErrorCell && dupLabels && dupLabels.length > 0) {
     tooltipParts.push(dupLabels.join(', '));
   }
   const valueDesc = renderWhitespaceTooltip(value);
   if (valueDesc) tooltipParts.push(valueDesc);
-  if (isEdited) {
+  if (isEdited && !isPending) {
     tooltipParts.push(`Edited (original: "${originalValue ?? ''}")`);
   }
   tooltipParts.push('Click to edit');
@@ -352,8 +371,12 @@ const EditableDataCell: React.FC<EditableDataCellProps> = ({
           value={draft}
           aria-label={`Edit ${columnName} for Row ${originalRowNumber}`}
           onChange={(e) => {
-            draftRef.current = e.target.value;
-            setDraft(e.target.value);
+            const nextVal = e.target.value;
+            draftRef.current = nextVal;
+            setDraft(nextVal);
+            if (editSessionRef.current) {
+              onLiveDirtyChange?.(nextVal !== editSessionRef.current.initialValue);
+            }
           }}
           onBlur={commitEdit}
           onKeyDown={(e) => {
@@ -397,6 +420,7 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
   editedCellKeys,
   originalValueByEditedKey,
   onEditCellValue,
+  onCommitBatchCellEdits,
   onRevertAllCellEdits,
   onToggleTrimOuterWhitespace,
   onUpdateDupConfig,
@@ -423,6 +447,166 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
   const [rowsPerPage, setRowsPerPage] = useState<RowsPerPageOption>(50);
   const [dupPage, setDupPage] = useState(1);
   const [dupRowsPerPage, setDupRowsPerPage] = useState<RowsPerPageOption>(50);
+
+  // Staged edits per duplicate table — remain local to that duplicate table until "Re-validate" is clicked
+  const [pendingDupEdits, setPendingDupEdits] = useState<
+    Record<string, Record<string, CellEditOverride>>
+  >({});
+  const pendingDupEditsRef = useRef<Record<string, Record<string, CellEditOverride>>>({});
+  // Tracks if an actively focused cell in a duplicate table currently has unsaved keystrokes differing from its value
+  const [liveDirtyGroupId, setLiveDirtyGroupId] = useState<string | null>(null);
+
+  const updatePendingDupEdits = (
+    updater: (
+      prev: Record<string, Record<string, CellEditOverride>>
+    ) => Record<string, Record<string, CellEditOverride>>
+  ) => {
+    const next = updater(pendingDupEditsRef.current);
+    pendingDupEditsRef.current = next;
+    setPendingDupEdits(next);
+  };
+
+  const stageDuplicateCellEdit = (
+    groupId: string,
+    target: CellEditTarget,
+    nextValue: string,
+    committedValue: string
+  ) => {
+    const cellKey = `${target.recordId}::${target.masterColId}`;
+    updatePendingDupEdits((prev) => {
+      const groupMap = prev[groupId] || {};
+      if (nextValue === committedValue) {
+        if (!(cellKey in groupMap)) return prev;
+        const nextGroup = { ...groupMap };
+        delete nextGroup[cellKey];
+        const nextAll = { ...prev };
+        if (Object.keys(nextGroup).length === 0) {
+          delete nextAll[groupId];
+        } else {
+          nextAll[groupId] = nextGroup;
+        }
+        return nextAll;
+      }
+
+      const frozenOverride: CellEditOverride = Object.freeze({
+        recordId: target.recordId,
+        fileId: target.fileId,
+        originalRowNumber: target.originalRowNumber,
+        masterColId: target.masterColId,
+        value: nextValue,
+      });
+
+      return {
+        ...prev,
+        [groupId]: {
+          ...groupMap,
+          [cellKey]: frozenOverride,
+        },
+      };
+    });
+  };
+
+  const handleRevalidateGroup = (groupId: string) => {
+    const groupMap = pendingDupEditsRef.current[groupId];
+    if (!groupMap) return;
+    const overrides = Object.values(groupMap) as CellEditOverride[];
+    if (overrides.length === 0) return;
+
+    const committedCellKeys = new Set(overrides.map((o) => `${o.recordId}::${o.masterColId}`));
+    onCommitBatchCellEdits(overrides);
+    setExportSuccess(null);
+
+    updatePendingDupEdits((prev) => {
+      const nextAll: Record<string, Record<string, CellEditOverride>> = {};
+      for (const [gId, map] of Object.entries(prev) as [
+        string,
+        Record<string, CellEditOverride>,
+      ][]) {
+        if (gId === groupId) continue;
+        const remaining: Record<string, CellEditOverride> = {};
+        for (const [cKey, ov] of Object.entries(map) as [string, CellEditOverride][]) {
+          if (!committedCellKeys.has(cKey)) {
+            remaining[cKey] = ov;
+          }
+        }
+        if (Object.keys(remaining).length > 0) {
+          nextAll[gId] = remaining;
+        }
+      }
+      return nextAll;
+    });
+    setLiveDirtyGroupId((cur) => (cur === groupId ? null : cur));
+  };
+
+  const handleDiscardGroupEdits = (groupId: string) => {
+    updatePendingDupEdits((prev) => {
+      if (!(groupId in prev)) return prev;
+      const next = { ...prev };
+      delete next[groupId];
+      return next;
+    });
+    setLiveDirtyGroupId((cur) => (cur === groupId ? null : cur));
+  };
+
+  const clearPendingCellAcrossDuplicateTables = (target: CellEditTarget) => {
+    const cellKey = `${target.recordId}::${target.masterColId}`;
+    updatePendingDupEdits((prev) => {
+      let changed = false;
+      const nextAll: Record<string, Record<string, CellEditOverride>> = {};
+      for (const [gId, map] of Object.entries(prev) as [
+        string,
+        Record<string, CellEditOverride>,
+      ][]) {
+        if (cellKey in map) {
+          changed = true;
+          const remaining = { ...map };
+          delete remaining[cellKey];
+          if (Object.keys(remaining).length > 0) {
+            nextAll[gId] = remaining;
+          }
+        } else {
+          nextAll[gId] = map;
+        }
+      }
+      return changed ? nextAll : prev;
+    });
+  };
+
+  const activeDuplicateGroupIdSet = useMemo(
+    () => new Set(duplicateGroups.map((g) => g.groupId)),
+    [duplicateGroups]
+  );
+
+  const totalPendingDupEdits = useMemo(() => {
+    let count = 0;
+    for (const [gId, map] of Object.entries(pendingDupEdits) as [
+      string,
+      Record<string, CellEditOverride>,
+    ][]) {
+      if (!activeDuplicateGroupIdSet.has(gId)) continue;
+      count += Object.keys(map).length;
+    }
+    return count;
+  }, [pendingDupEdits, activeDuplicateGroupIdSet]);
+
+  const handleRevalidateAllGroups = () => {
+    const allOverrides: CellEditOverride[] = [];
+    for (const [gId, map] of Object.entries(pendingDupEditsRef.current) as [
+      string,
+      Record<string, CellEditOverride>,
+    ][]) {
+      if (!activeDuplicateGroupIdSet.has(gId)) continue;
+      for (const ov of Object.values(map) as CellEditOverride[]) {
+        allOverrides.push(ov);
+      }
+    }
+    if (allOverrides.length === 0) return;
+    onCommitBatchCellEdits(allOverrides);
+    setExportSuccess(null);
+    updatePendingDupEdits(() => ({}));
+    setLiveDirtyGroupId(null);
+  };
+
   const [isExporting, setIsExporting] = useState(false);
   const [exportSuccess, setExportSuccess] = useState<{
     downloadedName: string;
@@ -855,11 +1039,21 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
                     Fields to Check for Duplicates
                   </h4>
                   <p className="text-xs text-gray-500 mt-0.5">
-                    Select any columns besides Email (e.g. S.ID, Payroll ID, Phone) to flag matching values across or within files. Click any cell in a duplicate row below to edit it directly and refresh duplicate status across all tables.
+                    Select any columns besides Email (e.g. S.ID, Payroll ID, Phone) to flag matching values across or within files. Click any cell in a duplicate table below to edit it, then click <strong className="text-blue-700">Re-validate</strong> on that table to push changes to the Master Review Table and refresh duplicates.
                   </p>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {totalPendingDupEdits > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleRevalidateAllGroups}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 border border-blue-700 rounded-md shadow-xs transition-colors whitespace-nowrap"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      Re-validate All ({totalPendingDupEdits})
+                    </button>
+                  )}
                   {masterColumns.length > 10 && (
                     <div className="relative">
                       <Search className="w-3.5 h-3.5 text-gray-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -1018,13 +1212,27 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
                   ).length;
                   const allInGroupIncluded = includedInGroupCount === groupRecordIds.length;
                   const allInGroupExcluded = includedInGroupCount === 0;
+                  const groupPendingMap = pendingDupEdits[group.groupId] || {};
+                  const groupPendingCount = Object.keys(groupPendingMap).length;
+                  const hasGroupChanges =
+                    groupPendingCount > 0 || liveDirtyGroupId === group.groupId;
 
                   return (
                     <div
                       key={group.groupId}
-                      className="border border-red-200 rounded-lg overflow-hidden"
+                      className={`border rounded-lg overflow-hidden transition-colors ${
+                        hasGroupChanges
+                          ? 'border-blue-400 ring-1 ring-blue-200'
+                          : 'border-red-200'
+                      }`}
                     >
-                      <div className="px-4 py-2.5 bg-red-50/60 border-b border-red-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div
+                        className={`px-4 py-2.5 border-b flex flex-wrap items-center justify-between gap-2 text-xs ${
+                          hasGroupChanges
+                            ? 'bg-blue-50/60 border-blue-200'
+                            : 'bg-red-50/60 border-red-200'
+                        }`}
+                      >
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="inline-flex items-center px-2 py-0.5 rounded bg-red-100 text-red-800 font-bold border border-red-200">
                             {group.reasonLabel}
@@ -1040,9 +1248,39 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
                           <span className="text-gray-600 tabular-nums">
                             {includedInGroupCount} of {group.records.length} included in master
                           </span>
+                          {hasGroupChanges && (
+                            <>
+                              <span className="text-gray-400">·</span>
+                              <span className="text-blue-700 font-semibold tabular-nums">
+                                {Math.max(1, groupPendingCount)} pending change
+                                {groupPendingCount > 1 ? 's' : ''}
+                              </span>
+                            </>
+                          )}
                         </div>
 
                         <div className="flex items-center gap-2 shrink-0">
+                          {hasGroupChanges && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => handleRevalidateGroup(group.groupId)}
+                                className="inline-flex items-center gap-1.5 px-3 py-1 text-[11px] font-semibold text-white bg-blue-600 hover:bg-blue-700 border border-blue-700 rounded shadow-xs transition-colors whitespace-nowrap"
+                              >
+                                <RefreshCw className="w-3 h-3" />
+                                Re-validate
+                              </button>
+                              {groupPendingCount > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleDiscardGroupEdits(group.groupId)}
+                                  className="px-2 py-1 text-[11px] font-medium text-gray-600 hover:text-gray-900 bg-white border border-gray-200 hover:bg-gray-50 rounded transition-colors whitespace-nowrap"
+                                >
+                                  Discard
+                                </button>
+                              )}
+                            </>
+                          )}
                           <button
                             type="button"
                             onClick={() => onSetExcludeRecords(groupRecordIds, true)}
@@ -1149,9 +1387,13 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
                                     </span>
                                   </td>
                                   {previewCols.map((col) => {
-                                    const val = rec.valuesByMasterId[col.id] || '';
+                                    const committedVal = rec.valuesByMasterId[col.id] || '';
                                     const isErrorCol = groupColIdSet.has(col.id);
                                     const cellKey = `${rec.recordId}::${col.id}`;
+                                    const pendingOverride = groupPendingMap[cellKey];
+                                    const displayVal = pendingOverride
+                                      ? pendingOverride.value
+                                      : committedVal;
                                     const isEdited = editedCellKeys.has(cellKey);
                                     return (
                                       <EditableDataCell
@@ -1161,16 +1403,27 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
                                         originalRowNumber={rec.originalRowNumber}
                                         masterColId={col.id}
                                         columnName={col.name}
-                                        value={val}
+                                        value={displayVal}
                                         isEdited={isEdited}
+                                        isPending={Boolean(pendingOverride)}
                                         originalValue={originalValueByEditedKey.get(cellKey)}
                                         highlightSpaces={highlightSpaces}
                                         isDupErrorCell={isErrorCol}
                                         dupLabels={isErrorCol ? [group.reasonLabel] : undefined}
                                         variant="duplicate"
+                                        onLiveDirtyChange={(isDirty) => {
+                                          setLiveDirtyGroupId((cur) => {
+                                            if (isDirty) return group.groupId;
+                                            return cur === group.groupId ? null : cur;
+                                          });
+                                        }}
                                         onCommitEdit={(target, nextVal) => {
-                                          onEditCellValue(target, nextVal);
-                                          setExportSuccess(null);
+                                          stageDuplicateCellEdit(
+                                            group.groupId,
+                                            target,
+                                            nextVal,
+                                            committedVal
+                                          );
                                         }}
                                       />
                                     );
@@ -1547,6 +1800,7 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
                             dupLabels={dupInfo?.labels}
                             variant="master"
                             onCommitEdit={(target, nextVal) => {
+                              clearPendingCellAcrossDuplicateTables(target);
                               onEditCellValue(target, nextVal);
                               setExportSuccess(null);
                             }}
@@ -1601,6 +1855,21 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
               <span className="mx-1.5 text-gray-300">·</span>
               Sheet {excludedRecordIds.size > 0 ? '3' : '2'} (<strong>Source Traceability</strong>): Per-file mapping summary &amp; exact row-by-row source file lineage.
             </p>
+            {totalPendingDupEdits > 0 && (
+              <div className="mb-3 px-3 py-2 rounded-lg bg-blue-100/70 border border-blue-300 text-xs text-blue-950 flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  You have <strong className="tabular-nums">{totalPendingDupEdits}</strong> unvalidated edit{totalPendingDupEdits === 1 ? '' : 's'} in Duplicate Employee Review tables that have not been pushed to the Master Review Table yet.
+                </span>
+                <button
+                  type="button"
+                  onClick={handleRevalidateAllGroups}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded transition-colors whitespace-nowrap"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  Re-validate Now
+                </button>
+              </div>
+            )}
             <div className="flex items-center gap-2 max-w-md">
               <label htmlFor="export-filename" className="text-xs font-semibold text-gray-700 whitespace-nowrap">
                 File name:

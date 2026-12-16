@@ -10,6 +10,7 @@ import {
   type FileColumnMapping,
   type FormatCluster,
   type MasterColumn,
+  type MergedRowWithLineage,
   type UploadedSpreadsheet,
 } from './types';
 import {
@@ -699,6 +700,69 @@ const App: React.FC = () => {
     [rawMergedRows, masterColumns]
   );
 
+  // Strictly verified atomic batch cell edit handler (used by Duplicate table "Re-validate")
+  const handleCommitBatchCellEdits = useCallback(
+    (edits: CellEditOverride[]) => {
+      if (edits.length === 0) return;
+
+      const baseRowById = new Map<string, MergedRowWithLineage>(
+        rawMergedRows.map((r) => [r.recordId, r])
+      );
+      const validColIds = new Set(masterColumns.map((c) => c.id));
+
+      setCellEditsByRecordId((prev) => {
+        let changed = false;
+        const nextAll: Record<string, Record<string, CellEditOverride>> = { ...prev };
+
+        for (const edit of edits) {
+          const baseRow = baseRowById.get(edit.recordId);
+          // Strict 4-part row-identity lock: refuse any edit whose file/row/column doesn't match
+          if (
+            !baseRow ||
+            baseRow.fileId !== edit.fileId ||
+            baseRow.originalRowNumber !== edit.originalRowNumber ||
+            !validColIds.has(edit.masterColId)
+          ) {
+            continue;
+          }
+
+          const originalDisplay = baseRow.valuesByMasterId[edit.masterColId] ?? '';
+          const existingRecordEdits = nextAll[baseRow.recordId];
+
+          if (edit.value === originalDisplay) {
+            if (existingRecordEdits && edit.masterColId in existingRecordEdits) {
+              changed = true;
+              const nextRecordEdits = { ...existingRecordEdits };
+              delete nextRecordEdits[edit.masterColId];
+              if (Object.keys(nextRecordEdits).length === 0) {
+                delete nextAll[baseRow.recordId];
+              } else {
+                nextAll[baseRow.recordId] = nextRecordEdits;
+              }
+            }
+            continue;
+          }
+
+          changed = true;
+          const frozenOverride: CellEditOverride = Object.freeze({
+            recordId: baseRow.recordId,
+            fileId: baseRow.fileId,
+            originalRowNumber: baseRow.originalRowNumber,
+            masterColId: edit.masterColId,
+            value: edit.value,
+          });
+          nextAll[baseRow.recordId] = {
+            ...(existingRecordEdits || {}),
+            [edit.masterColId]: frozenOverride,
+          };
+        }
+
+        return changed ? nextAll : prev;
+      });
+    },
+    [rawMergedRows, masterColumns]
+  );
+
   const handleRevertAllCellEdits = useCallback(() => {
     setCellEditsByRecordId({});
   }, []);
@@ -841,6 +905,7 @@ const App: React.FC = () => {
               editedCellKeys={editedCellKeys}
               originalValueByEditedKey={originalValueByEditedKey}
               onEditCellValue={handleEditCellValue}
+              onCommitBatchCellEdits={handleCommitBatchCellEdits}
               onRevertAllCellEdits={handleRevertAllCellEdits}
               onToggleTrimOuterWhitespace={setTrimOuterWhitespace}
               onUpdateDupConfig={setDupConfig}
