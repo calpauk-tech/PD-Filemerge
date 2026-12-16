@@ -50,6 +50,7 @@ interface ReviewExportStepProps {
   onToggleTrimOuterWhitespace: (enabled: boolean) => void;
   onUpdateDupConfig: (next: DuplicateDetectionConfig) => void;
   onToggleExcludeRecord: (recordId: string) => void;
+  onSetExcludeRecords: (recordIds: string[], exclude: boolean) => void;
   onExcludeExtraDuplicates: () => void;
   onKeepAllRows: () => void;
   onRenameMasterColumn: (id: string, newName: string) => void;
@@ -60,7 +61,103 @@ interface ReviewExportStepProps {
   onStartOver: () => void;
 }
 
-const PAGE_SIZE = 50;
+type RowsPerPageOption = 50 | 100 | 200 | 'all';
+const ROWS_PER_PAGE_OPTIONS: RowsPerPageOption[] = [50, 100, 200, 'all'];
+
+interface TablePaginationFooterProps {
+  totalItems: number;
+  page: number;
+  rowsPerPage: RowsPerPageOption;
+  unitLabel?: string;
+  sizeLabel?: string;
+  borderTop?: boolean;
+  onPageChange: (nextPage: number) => void;
+  onRowsPerPageChange: (nextSize: RowsPerPageOption) => void;
+}
+
+const TablePaginationFooter: React.FC<TablePaginationFooterProps> = ({
+  totalItems,
+  page,
+  rowsPerPage,
+  unitLabel = 'rows',
+  sizeLabel = 'Rows per page:',
+  borderTop = true,
+  onPageChange,
+  onRowsPerPageChange,
+}) => {
+  if (totalItems === 0) return null;
+
+  const totalPages =
+    rowsPerPage === 'all' ? 1 : Math.max(1, Math.ceil(totalItems / rowsPerPage));
+  const safePage = Math.min(page, totalPages);
+  const startIdx = rowsPerPage === 'all' ? 1 : (safePage - 1) * rowsPerPage + 1;
+  const endIdx =
+    rowsPerPage === 'all' ? totalItems : Math.min(safePage * rowsPerPage, totalItems);
+
+  return (
+    <div
+      className={`px-4 py-2.5 bg-gray-50 ${
+        borderTop ? 'border-t border-gray-200' : ''
+      } flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs text-gray-600`}
+    >
+      <div className="flex flex-col gap-1.5">
+        <span className="tabular-nums font-medium text-gray-700">
+          Showing {startIdx.toLocaleString()}–{endIdx.toLocaleString()} of{' '}
+          {totalItems.toLocaleString()} {unitLabel}
+        </span>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="text-[11px] text-gray-500 mr-0.5">{sizeLabel}</span>
+          {ROWS_PER_PAGE_OPTIONS.map((opt) => {
+            const isActive = rowsPerPage === opt;
+            return (
+              <button
+                key={String(opt)}
+                type="button"
+                onClick={() => {
+                  onRowsPerPageChange(opt);
+                  onPageChange(1);
+                }}
+                className={`px-2 py-0.5 text-[11px] rounded border transition-colors tabular-nums ${
+                  isActive
+                    ? 'bg-blue-600 text-white border-blue-600 font-semibold shadow-2xs'
+                    : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-100'
+                }`}
+              >
+                {opt === 'all' ? 'All' : opt}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {totalPages > 1 && (
+        <div className="flex items-center gap-2 shrink-0 self-start sm:self-center">
+          <button
+            type="button"
+            onClick={() => onPageChange(Math.max(1, safePage - 1))}
+            disabled={safePage <= 1}
+            className="inline-flex items-center gap-1 px-2.5 py-1 border border-gray-300 bg-white rounded hover:bg-gray-50 disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            <ChevronLeft className="w-3.5 h-3.5" />
+            Prev
+          </button>
+          <span className="tabular-nums font-medium">
+            Page {safePage} of {totalPages}
+          </span>
+          <button
+            type="button"
+            onClick={() => onPageChange(Math.min(totalPages, safePage + 1))}
+            disabled={safePage >= totalPages}
+            className="inline-flex items-center gap-1 px-2.5 py-1 border border-gray-300 bg-white rounded hover:bg-gray-50 disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            Next
+            <ChevronRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+    </div>
+  );
+};
 
 const renderWhitespaceTooltip = (val: string): string => {
   if (!hasOuterWhitespace(val)) return val;
@@ -118,6 +215,7 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
   onToggleTrimOuterWhitespace,
   onUpdateDupConfig,
   onToggleExcludeRecord,
+  onSetExcludeRecords,
   onExcludeExtraDuplicates,
   onKeepAllRows,
   onRenameMasterColumn,
@@ -136,6 +234,9 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
   const [fileFilter, setFileFilter] = useState<string>('ALL');
   const [rowStatusFilter, setRowStatusFilter] = useState<'all' | 'duplicates' | 'whitespace' | 'excluded'>('all');
   const [page, setPage] = useState(1);
+  const [rowsPerPage, setRowsPerPage] = useState<RowsPerPageOption>(50);
+  const [dupPage, setDupPage] = useState(1);
+  const [dupRowsPerPage, setDupRowsPerPage] = useState<RowsPerPageOption>(50);
   const [isExporting, setIsExporting] = useState(false);
   const [exportSuccess, setExportSuccess] = useState<{
     downloadedName: string;
@@ -202,6 +303,17 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
     return filtered.length > 0 ? filtered : duplicateGroups;
   }, [duplicateGroups, dupReasonFilter]);
 
+  const dupTotalPages =
+    dupRowsPerPage === 'all'
+      ? 1
+      : Math.max(1, Math.ceil(visibleDuplicateGroups.length / dupRowsPerPage));
+  const safeDupPage = Math.min(dupPage, dupTotalPages);
+  const pageDuplicateGroups = useMemo(() => {
+    if (dupRowsPerPage === 'all') return visibleDuplicateGroups;
+    const start = (safeDupPage - 1) * dupRowsPerPage;
+    return visibleDuplicateGroups.slice(start, start + dupRowsPerPage);
+  }, [visibleDuplicateGroups, safeDupPage, dupRowsPerPage]);
+
   const activeDuplicateFieldLabels = useMemo(() => {
     const nameById = new Map<string, string>(masterColumns.map((c) => [c.id, c.name]));
     const labels: string[] = [];
@@ -225,6 +337,7 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
       checkedColumnIds: nextIds,
     });
     setDupReasonFilter('ALL');
+    setDupPage(1);
   };
 
   const canCheckFullName = Boolean(
@@ -265,16 +378,85 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
     return { emptyIds, dupIds, hasErrors: emptyIds.size > 0 || dupIds.size > 0 };
   }, [masterColumns]);
 
-  const exportedRowCount = mergedRows.length - excludedRecordIds.size;
+  const includedRows = useMemo(
+    () => mergedRows.filter((r) => !excludedRecordIds.has(r.recordId)),
+    [mergedRows, excludedRecordIds]
+  );
 
-  // Filtered preview rows
+  const excludedRows = useMemo(
+    () => mergedRows.filter((r) => excludedRecordIds.has(r.recordId)),
+    [mergedRows, excludedRecordIds]
+  );
+
+  const exportedRowCount = includedRows.length;
+
+  // Dynamic counts strictly for INCLUDED rows in the Master Review Table
+  const includedDuplicateCount = useMemo(
+    () => includedRows.filter((r) => duplicateRecordIdSet.has(r.recordId)).length,
+    [includedRows, duplicateRecordIdSet]
+  );
+
+  const includedWhitespaceCount = useMemo(
+    () => includedRows.filter((r) => activeWhitespaceSummary.rowIds.has(r.recordId)).length,
+    [includedRows, activeWhitespaceSummary]
+  );
+
+  const includedCountByFile = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const r of includedRows) {
+      map.set(r.fileId, (map.get(r.fileId) || 0) + 1);
+    }
+    return map;
+  }, [includedRows]);
+
+  // All record IDs across currently visible duplicate groups (for Select All / Deselect All)
+  const visibleDuplicateRecordIds = useMemo(() => {
+    const seen = new Set<string>();
+    for (const grp of visibleDuplicateGroups) {
+      for (const rec of grp.records) {
+        seen.add(rec.recordId);
+      }
+    }
+    return Array.from(seen);
+  }, [visibleDuplicateGroups]);
+
+  const allVisibleDuplicatesExcluded = useMemo(
+    () =>
+      visibleDuplicateRecordIds.length > 0 &&
+      visibleDuplicateRecordIds.every((id) => excludedRecordIds.has(id)),
+    [visibleDuplicateRecordIds, excludedRecordIds]
+  );
+
+  const allVisibleDuplicatesIncluded = useMemo(
+    () =>
+      visibleDuplicateRecordIds.length > 0 &&
+      visibleDuplicateRecordIds.every((id) => !excludedRecordIds.has(id)),
+    [visibleDuplicateRecordIds, excludedRecordIds]
+  );
+
+  // If user is on the Excluded tab and restores the last excluded row, return to Included view
+  const effectiveRowStatusFilter =
+    rowStatusFilter === 'excluded' && excludedRows.length === 0 ? 'all' : rowStatusFilter;
+
+  // Filtered rows: Master Review Table strictly excludes deselected rows; Excluded tab shows only deselected rows
   const filteredRows = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return mergedRows.filter((row) => {
+    const baseRows = effectiveRowStatusFilter === 'excluded' ? excludedRows : includedRows;
+
+    return baseRows.filter((row) => {
       if (fileFilter !== 'ALL' && row.fileId !== fileFilter) return false;
-      if (rowStatusFilter === 'duplicates' && !duplicateRecordIdSet.has(row.recordId)) return false;
-      if (rowStatusFilter === 'whitespace' && !activeWhitespaceSummary.rowIds.has(row.recordId)) return false;
-      if (rowStatusFilter === 'excluded' && !excludedRecordIds.has(row.recordId)) return false;
+      if (
+        effectiveRowStatusFilter === 'duplicates' &&
+        !duplicateRecordIdSet.has(row.recordId)
+      ) {
+        return false;
+      }
+      if (
+        effectiveRowStatusFilter === 'whitespace' &&
+        !activeWhitespaceSummary.rowIds.has(row.recordId)
+      ) {
+        return false;
+      }
 
       if (q) {
         if (row.fileName.toLowerCase().includes(q)) return true;
@@ -285,22 +467,24 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
       return true;
     });
   }, [
-    mergedRows,
+    includedRows,
+    excludedRows,
     fileFilter,
-    rowStatusFilter,
+    effectiveRowStatusFilter,
     searchQuery,
     masterColumns,
     duplicateRecordIdSet,
     activeWhitespaceSummary,
-    excludedRecordIds,
   ]);
 
-  const totalPages = Math.max(1, Math.ceil(filteredRows.length / PAGE_SIZE));
+  const totalPages =
+    rowsPerPage === 'all' ? 1 : Math.max(1, Math.ceil(filteredRows.length / rowsPerPage));
   const safePage = Math.min(page, totalPages);
   const pageRows = useMemo(() => {
-    const start = (safePage - 1) * PAGE_SIZE;
-    return filteredRows.slice(start, start + PAGE_SIZE);
-  }, [filteredRows, safePage]);
+    if (rowsPerPage === 'all') return filteredRows;
+    const start = (safePage - 1) * rowsPerPage;
+    return filteredRows.slice(start, start + rowsPerPage);
+  }, [filteredRows, safePage, rowsPerPage]);
 
   const handleExportClick = async () => {
     if (headerValidation.hasErrors || (exportedRowCount === 0 && excludedRecordIds.size === 0) || isExporting) return;
@@ -502,14 +686,32 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
                       />
                     </div>
                   )}
-                  {duplicateGroups.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={onExcludeExtraDuplicates}
-                      className="px-3 py-1.5 text-xs font-semibold text-amber-800 bg-amber-50 border border-amber-200 hover:bg-amber-100 rounded-md transition-colors whitespace-nowrap"
-                    >
-                      Keep First Copy Only
-                    </button>
+                  {visibleDuplicateRecordIds.length > 0 && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => onSetExcludeRecords(visibleDuplicateRecordIds, true)}
+                        disabled={allVisibleDuplicatesExcluded}
+                        className="px-3 py-1.5 text-xs font-semibold text-red-700 bg-red-50 border border-red-200 hover:bg-red-100 disabled:opacity-45 disabled:cursor-not-allowed rounded-md transition-colors whitespace-nowrap"
+                      >
+                        Deselect All Duplicates
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onSetExcludeRecords(visibleDuplicateRecordIds, false)}
+                        disabled={allVisibleDuplicatesIncluded}
+                        className="px-3 py-1.5 text-xs font-semibold text-blue-700 bg-blue-50 border border-blue-200 hover:bg-blue-100 disabled:opacity-45 disabled:cursor-not-allowed rounded-md transition-colors whitespace-nowrap"
+                      >
+                        Select All Duplicates
+                      </button>
+                      <button
+                        type="button"
+                        onClick={onExcludeExtraDuplicates}
+                        className="px-3 py-1.5 text-xs font-semibold text-amber-800 bg-amber-50 border border-amber-200 hover:bg-amber-100 rounded-md transition-colors whitespace-nowrap"
+                      >
+                        Keep First Copy Only
+                      </button>
+                    </>
                   )}
                   {excludedRecordIds.size > 0 && (
                     <button
@@ -560,6 +762,7 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
                       onChange={(e) => {
                         onUpdateDupConfig({ ...dupConfig, checkFullName: e.target.checked });
                         setDupReasonFilter('ALL');
+                        setDupPage(1);
                       }}
                       className="rounded border-gray-300 text-blue-600 focus:ring-blue-500"
                     />
@@ -575,7 +778,10 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
                 <span className="text-xs font-semibold text-gray-500">Filter flagged type:</span>
                 <button
                   type="button"
-                  onClick={() => setDupReasonFilter('ALL')}
+                  onClick={() => {
+                    setDupReasonFilter('ALL');
+                    setDupPage(1);
+                  }}
                   className={`px-2.5 py-1 text-xs font-semibold rounded-md border transition-colors ${
                     dupReasonFilter === 'ALL'
                       ? 'bg-gray-900 text-white border-gray-900'
@@ -588,7 +794,10 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
                   <button
                     key={reasonLabel}
                     type="button"
-                    onClick={() => setDupReasonFilter(reasonLabel)}
+                    onClick={() => {
+                      setDupReasonFilter(reasonLabel);
+                      setDupPage(1);
+                    }}
                     className={`px-2.5 py-1 text-xs font-semibold rounded-md border transition-colors tabular-nums ${
                       dupReasonFilter === reasonLabel
                         ? 'bg-red-600 text-white border-red-600'
@@ -608,15 +817,21 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
                   : `No duplicates found across ${activeDuplicateFieldLabels.join(', ')}.`}
               </div>
             ) : (
-              <div className="space-y-4 max-h-[420px] overflow-y-auto pr-1">
-                {visibleDuplicateGroups.map((group) => {
-                  // Always ensure the duplicate column(s) appear in the group preview table
+              <div>
+                <div className="space-y-4 max-h-[460px] overflow-y-auto pr-1">
+                  {pageDuplicateGroups.map((group) => {
+                  // Show duplicate column(s) first, followed by ALL other master columns so users can compare every detail
                   const groupColIdSet = new Set(group.columnIds);
                   const priorityCols = masterColumns.filter((c) => groupColIdSet.has(c.id));
-                  const otherCols = masterColumns
-                    .filter((c) => !groupColIdSet.has(c.id))
-                    .slice(0, Math.max(4, 7 - priorityCols.length));
+                  const otherCols = masterColumns.filter((c) => !groupColIdSet.has(c.id));
                   const previewCols = [...priorityCols, ...otherCols];
+
+                  const groupRecordIds = group.records.map((r) => r.recordId);
+                  const includedInGroupCount = groupRecordIds.filter(
+                    (id) => !excludedRecordIds.has(id)
+                  ).length;
+                  const allInGroupIncluded = includedInGroupCount === groupRecordIds.length;
+                  const allInGroupExcluded = includedInGroupCount === 0;
 
                   return (
                     <div
@@ -633,16 +848,66 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
                           </span>
                           <span className="text-gray-400">·</span>
                           <span className="text-red-800 font-medium tabular-nums">
-                            {group.records.length} occurrences
+                            All {group.records.length} instances shown
                           </span>
+                          <span className="text-gray-400">·</span>
+                          <span className="text-gray-600 tabular-nums">
+                            {includedInGroupCount} of {group.records.length} included in master
+                          </span>
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => onSetExcludeRecords(groupRecordIds, true)}
+                            disabled={allInGroupExcluded}
+                            className="px-2.5 py-1 text-[11px] font-semibold text-red-700 bg-white border border-red-200 hover:bg-red-50 disabled:opacity-40 disabled:cursor-not-allowed rounded transition-colors whitespace-nowrap"
+                          >
+                            Deselect All
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onSetExcludeRecords(groupRecordIds, false)}
+                            disabled={allInGroupIncluded}
+                            className="px-2.5 py-1 text-[11px] font-semibold text-blue-700 bg-white border border-blue-200 hover:bg-blue-50 disabled:opacity-40 disabled:cursor-not-allowed rounded transition-colors whitespace-nowrap"
+                          >
+                            Select All
+                          </button>
                         </div>
                       </div>
                       <ScrollableTableContainer>
                         <table className="w-full min-w-[760px] text-left text-xs">
                           <thead className="bg-gray-50 border-b border-gray-100">
                             <tr>
-                              <th className="py-2 px-3 font-semibold text-gray-600 w-28">Master Export</th>
-                              <th className="py-2 px-3 font-semibold text-gray-600">Source File &amp; Row</th>
+                              <th className="py-2 px-3 font-semibold text-gray-600 w-32 whitespace-nowrap">
+                                <label className="inline-flex items-center gap-2 cursor-pointer select-none">
+                                  <input
+                                    type="checkbox"
+                                    checked={allInGroupIncluded}
+                                    ref={(el) => {
+                                      if (el) {
+                                        el.indeterminate =
+                                          !allInGroupIncluded && !allInGroupExcluded;
+                                      }
+                                    }}
+                                    onChange={() =>
+                                      onSetExcludeRecords(groupRecordIds, allInGroupIncluded)
+                                    }
+                                    title={
+                                      allInGroupIncluded
+                                        ? 'Deselect all instances in this duplicate group'
+                                        : 'Select all instances in this duplicate group'
+                                    }
+                                  />
+                                  <span>Master Export</span>
+                                </label>
+                              </th>
+                              <th className="py-2 px-3 font-semibold text-gray-600 whitespace-nowrap">
+                                Instance
+                              </th>
+                              <th className="py-2 px-3 font-semibold text-gray-600 whitespace-nowrap">
+                                Source File &amp; Row
+                              </th>
                               {previewCols.map((col) => {
                                 const isErrorCol = groupColIdSet.has(col.id);
                                 return (
@@ -661,7 +926,7 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-gray-100">
-                            {group.records.map((rec) => {
+                            {group.records.map((rec, instIdx) => {
                               const isExcluded = excludedRecordIds.has(rec.recordId);
                               return (
                                 <tr
@@ -672,7 +937,7 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
                                       : 'hover:bg-gray-50/80'
                                   }
                                 >
-                                  <td className="py-2 px-3">
+                                  <td className="py-2 px-3 whitespace-nowrap">
                                     <label className="inline-flex items-center gap-2 cursor-pointer">
                                       <input
                                         type="checkbox"
@@ -687,6 +952,9 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
                                         {isExcluded ? 'Excluded' : 'Include'}
                                       </span>
                                     </label>
+                                  </td>
+                                  <td className="py-2 px-3 font-mono text-[11px] text-gray-500 whitespace-nowrap tabular-nums">
+                                    #{instIdx + 1} of {group.records.length}
                                   </td>
                                   <td className="py-2 px-3 font-medium text-gray-700 whitespace-nowrap">
                                     {rec.fileName}{' '}
@@ -725,7 +993,20 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
                       </ScrollableTableContainer>
                     </div>
                   );
-                })}
+                  })}
+                </div>
+                <div className="mt-3 border border-gray-200 rounded-lg overflow-hidden">
+                  <TablePaginationFooter
+                    totalItems={visibleDuplicateGroups.length}
+                    page={safeDupPage}
+                    rowsPerPage={dupRowsPerPage}
+                    unitLabel={visibleDuplicateGroups.length === 1 ? 'duplicate group' : 'duplicate groups'}
+                    sizeLabel="Groups per page:"
+                    borderTop={false}
+                    onPageChange={setDupPage}
+                    onRowsPerPageChange={setDupRowsPerPage}
+                  />
+                </div>
               </div>
             )}
           </div>
@@ -808,18 +1089,24 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
         </div>
       )}
 
-      {/* Combined Data Preview Table */}
+      {/* Combined Data Preview / Master Review Table */}
       <div className="mb-8">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 mb-3">
           <div>
             <h3 className="text-base font-bold text-gray-900">
-              Combined Data Preview{' '}
+              {effectiveRowStatusFilter === 'excluded'
+                ? 'Excluded Employees Preview'
+                : 'Master Review Table'}{' '}
               <span className="text-sm font-normal text-gray-500 tabular-nums">
-                ({filteredRows.length.toLocaleString()} shown)
+                {effectiveRowStatusFilter === 'excluded'
+                  ? `(${filteredRows.length.toLocaleString()} excluded — exported to separate sheet)`
+                  : `(${filteredRows.length.toLocaleString()} of ${exportedRowCount.toLocaleString()} included employees)`}
               </span>
             </h3>
             <p className="text-xs text-gray-500">
-              Uncheck any employee to exclude them from Sheet 1 (they will be saved with full row info and highlighted duplicate errors on the Excluded Employees sheet). Source Origin is exported separately on the Source Traceability sheet.
+              {effectiveRowStatusFilter === 'excluded'
+                ? 'These deselected employees will NOT appear in Sheet 1 (Employees). They are exported to the separate "Excluded Employees" sheet with full row details and highlighted duplicate errors. Re-check any row to move it back.'
+                : 'Only included employees appear here and in Sheet 1 (Employees). Uncheck any row to immediately exclude it and move it to the separate "Excluded Employees" sheet.'}
             </p>
           </div>
 
@@ -844,12 +1131,12 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
                 setFileFilter(e.target.value);
                 setPage(1);
               }}
-              className="text-xs border border-gray-300 rounded-lg px-2.5 py-1.5 bg-white text-gray-700 focus:outline-none focus:ring-2 focus:ring-blue-500 max-w-[200px]"
+              className="text-xs border border-gray-300 rounded-lg px-2.5 py-1.5 bg-white text-gray-700 focus:outline-none focus:ring-2 focus:ring-blue-500 max-w-[220px]"
             >
               <option value="ALL">All Source Files ({validFiles.length})</option>
               {validFiles.map((f) => (
                 <option key={f.id} value={f.id}>
-                  {f.fileName} ({f.rows.length})
+                  {f.fileName} ({includedCountByFile.get(f.id) || 0} included)
                 </option>
               ))}
             </select>
@@ -861,11 +1148,13 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
                   setRowStatusFilter('all');
                   setPage(1);
                 }}
-                className={`px-2.5 py-1 rounded-md font-medium transition-colors whitespace-nowrap ${
-                  rowStatusFilter === 'all' ? 'bg-white text-gray-900 shadow-xs' : 'text-gray-600'
+                className={`px-2.5 py-1 rounded-md font-medium transition-colors whitespace-nowrap tabular-nums ${
+                  effectiveRowStatusFilter === 'all'
+                    ? 'bg-white text-gray-900 shadow-xs'
+                    : 'text-gray-600'
                 }`}
               >
-                All
+                Included ({exportedRowCount})
               </button>
               <button
                 type="button"
@@ -873,44 +1162,44 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
                   setRowStatusFilter('duplicates');
                   setPage(1);
                 }}
-                className={`px-2.5 py-1 rounded-md font-medium transition-colors whitespace-nowrap ${
-                  rowStatusFilter === 'duplicates'
-                    ? 'bg-white text-amber-800 shadow-xs'
+                className={`px-2.5 py-1 rounded-md font-medium transition-colors whitespace-nowrap tabular-nums ${
+                  effectiveRowStatusFilter === 'duplicates'
+                    ? 'bg-white text-red-700 shadow-xs'
                     : 'text-gray-600'
                 }`}
               >
-                Duplicates ({duplicateRecordIdSet.size})
+                Duplicates ({includedDuplicateCount})
               </button>
-              {activeWhitespaceSummary.rowIds.size > 0 && (
+              {includedWhitespaceCount > 0 && (
                 <button
                   type="button"
                   onClick={() => {
                     setRowStatusFilter('whitespace');
                     setPage(1);
                   }}
-                  className={`px-2.5 py-1 rounded-md font-medium transition-colors whitespace-nowrap ${
-                    rowStatusFilter === 'whitespace'
+                  className={`px-2.5 py-1 rounded-md font-medium transition-colors whitespace-nowrap tabular-nums ${
+                    effectiveRowStatusFilter === 'whitespace'
                       ? 'bg-white text-amber-800 shadow-xs'
                       : 'text-gray-600'
                   }`}
                 >
-                  Spaces ({activeWhitespaceSummary.rowIds.size})
+                  Spaces ({includedWhitespaceCount})
                 </button>
               )}
-              {excludedRecordIds.size > 0 && (
+              {excludedRows.length > 0 && (
                 <button
                   type="button"
                   onClick={() => {
                     setRowStatusFilter('excluded');
                     setPage(1);
                   }}
-                  className={`px-2.5 py-1 rounded-md font-medium transition-colors whitespace-nowrap ${
-                    rowStatusFilter === 'excluded'
-                      ? 'bg-white text-gray-900 shadow-xs'
-                      : 'text-gray-600'
+                  className={`px-2.5 py-1 rounded-md font-medium transition-colors whitespace-nowrap tabular-nums ${
+                    effectiveRowStatusFilter === 'excluded'
+                      ? 'bg-red-600 text-white shadow-xs'
+                      : 'text-red-700 hover:bg-red-50'
                   }`}
                 >
-                  Excluded ({excludedRecordIds.size})
+                  Excluded Sheet ({excludedRows.length})
                 </button>
               )}
             </div>
@@ -918,6 +1207,24 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
         </div>
 
         <div className="border border-gray-200 rounded-xl overflow-hidden">
+          {effectiveRowStatusFilter === 'excluded' && (
+            <div className="px-4 py-2.5 bg-red-50/70 border-b border-red-200 flex flex-wrap items-center justify-between gap-2 text-xs text-red-900">
+              <span>
+                <strong>Excluded Employees ({excludedRows.length}):</strong> All rows shown below (including rows deselected from Duplicates or the Master Review Table) will be exported to a separate <strong>Excluded Employees</strong> sheet with duplicate errors highlighted.
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  onKeepAllRows();
+                  setRowStatusFilter('all');
+                }}
+                className="font-semibold text-red-800 hover:text-red-950 underline whitespace-nowrap"
+              >
+                Restore All to Master
+              </button>
+            </div>
+          )}
+
           <ScrollableTableContainer maxHeightClass="max-h-[460px] overflow-y-auto">
             <table className="w-full text-left text-xs border-collapse">
               <thead className="bg-gray-50 sticky top-0 border-b border-gray-200 z-10">
@@ -940,17 +1247,21 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-gray-100">
-                {pageRows.map((row) => {
+                {pageRows.map((row, idxOnPage) => {
                   const isExcluded = excludedRecordIds.has(row.recordId);
                   const dupInfo = duplicateInfoByRecordId.get(row.recordId);
                   const isDuplicate = Boolean(dupInfo && dupInfo.labels.length > 0);
                   const rowHasSpaces = activeWhitespaceSummary.rowIds.has(row.recordId);
+                  const displayRowNum =
+                    rowsPerPage === 'all'
+                      ? idxOnPage + 1
+                      : (safePage - 1) * rowsPerPage + idxOnPage + 1;
                   return (
                     <tr
                       key={row.recordId}
                       className={
                         isExcluded
-                          ? 'bg-gray-50 text-gray-400'
+                          ? 'bg-red-50/20 hover:bg-red-50/40 text-gray-600'
                           : isDuplicate
                             ? 'bg-red-50/30 hover:bg-red-50/60'
                             : 'hover:bg-gray-50/80'
@@ -963,21 +1274,19 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
                           onChange={() => onToggleExcludeRecord(row.recordId)}
                           title={
                             isExcluded
-                              ? 'Excluded from Sheet 1 (will be saved in Excluded Employees sheet) — click to include'
-                              : 'Included in Master Export — uncheck to move to Excluded Employees sheet'
+                              ? 'Excluded from Sheet 1 (saved in Excluded Employees sheet) — click to restore to Master'
+                              : 'Included in Master Export — uncheck to remove from Master and move to Excluded Employees sheet'
                           }
                           className="cursor-pointer"
                         />
                       </td>
                       <td className="py-2 px-3 text-right font-mono text-gray-400 tabular-nums">
-                        {row.mergedRowNumber}
+                        {displayRowNum}
                       </td>
                       <td className="py-2 px-3 bg-gray-50/50 border-r border-gray-200 whitespace-nowrap">
                         <div className="flex items-center gap-1.5 flex-wrap">
                           <span
-                            className={`font-medium ${
-                              isExcluded ? 'text-gray-400 line-through' : 'text-gray-700'
-                            }`}
+                            className="font-medium text-gray-700"
                             title={row.fileName}
                           >
                             {row.fileName.length > 26
@@ -1015,11 +1324,9 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
                         return (
                           <td
                             key={col.id}
-                            className={`py-2 px-3 max-w-[240px] truncate ${
-                              isExcluded ? 'line-through text-gray-400' : 'text-gray-800'
-                            } ${
+                            className={`py-2 px-3 max-w-[240px] truncate text-gray-800 ${
                               isDupErrorCell
-                                ? 'bg-red-100/75 text-red-900 font-semibold ring-1 ring-inset ring-red-300/80'
+                                ? 'bg-red-100/80 text-red-900 font-semibold ring-1 ring-inset ring-red-300/80'
                                 : cellHasSpaces
                                   ? 'bg-amber-100/70 ring-1 ring-inset ring-amber-300/80'
                                   : ''
@@ -1051,39 +1358,15 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
             </table>
           </ScrollableTableContainer>
 
-          {/* Pagination Footer */}
-          {totalPages > 1 && (
-            <div className="px-4 py-2.5 bg-gray-50 border-t border-gray-200 flex items-center justify-between text-xs text-gray-600">
-              <span className="tabular-nums">
-                Showing {((safePage - 1) * PAGE_SIZE + 1).toLocaleString()}–
-                {Math.min(safePage * PAGE_SIZE, filteredRows.length).toLocaleString()} of{' '}
-                {filteredRows.length.toLocaleString()} rows
-              </span>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setPage((p) => Math.max(1, p - 1))}
-                  disabled={safePage <= 1}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 border border-gray-300 bg-white rounded hover:bg-gray-50 disabled:opacity-40 disabled:cursor-not-allowed"
-                >
-                  <ChevronLeft className="w-3.5 h-3.5" />
-                  Prev
-                </button>
-                <span className="tabular-nums font-medium">
-                  Page {safePage} of {totalPages}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-                  disabled={safePage >= totalPages}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 border border-gray-300 bg-white rounded hover:bg-gray-50 disabled:opacity-40 disabled:cursor-not-allowed"
-                >
-                  Next
-                  <ChevronRight className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            </div>
-          )}
+          {/* Pagination & Rows-Per-Page Footer */}
+          <TablePaginationFooter
+            totalItems={filteredRows.length}
+            page={safePage}
+            rowsPerPage={rowsPerPage}
+            unitLabel={filteredRows.length === 1 ? 'row' : 'rows'}
+            onPageChange={setPage}
+            onRowsPerPageChange={setRowsPerPage}
+          />
         </div>
       </div>
 

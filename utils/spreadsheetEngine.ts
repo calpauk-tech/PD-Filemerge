@@ -45,18 +45,216 @@ export const computeHeaderSignature = (headers: string[]): string =>
 export const computeHeaderSetSignature = (headers: string[]): string =>
   [...headers].map(normalizeHeader).sort().join('||');
 
+const isExcelDateFormat = (fmt: string | undefined): boolean => {
+  if (!fmt) return false;
+  const cleaned = fmt.replace(/"[^"]*"|\[[^\]]*\]|\\./g, '');
+  if (!cleaned || /^general$/i.test(cleaned.trim())) return false;
+  if (/[0#]/.test(cleaned)) return false;
+  return /[dmy]/i.test(cleaned);
+};
+
+/**
+ * SheetJS SSF fails to format date strings containing unescaped dots (e.g. "dd.mm.yyyy")
+ * because it treats "." as a decimal point. Escaping "." to "\." lets SSF render "30.05.2004".
+ */
+const escapeSsfDateDots = (fmt: string): string =>
+  fmt.replace(/(\\.|\.)/g, (match) => (match === '.' ? '\\.' : match));
+
+const localeToShortDateFormat = (locale: string): string | null => {
+  try {
+    const parts = new Intl.DateTimeFormat(locale, {
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(new Date(2004, 4, 30));
+
+    const pattern = parts
+      .map((p) => {
+        if (p.type === 'day') return 'dd';
+        if (p.type === 'month') return 'mm';
+        if (p.type === 'year') return 'yyyy';
+        if (p.type === 'literal') return p.value.replace(/[\u200E\u200F\u202A-\u202E]/g, '');
+        return '';
+      })
+      .join('')
+      .trim();
+
+    if (pattern.includes('dd') && pattern.includes('mm') && pattern.includes('yyyy')) {
+      return pattern;
+    }
+  } catch {
+    // Ignore invalid locale strings
+  }
+  return null;
+};
+
+/**
+ * Resolves the user's local Short Date format for rendering Excel's built-in locale-dependent
+ * Short Date format (numFmtId=14, which SheetJS otherwise hardcodes to US "m/d/yy" -> "5/30/04").
+ */
+const detectBrowserShortDateFormat = (): string => {
+  try {
+    const navLangs: string[] =
+      typeof navigator !== 'undefined'
+        ? Array.from(new Set([...(navigator.languages || []), navigator.language].filter(Boolean)))
+        : [];
+    const primary = navLangs[0] || '';
+    const primaryLower = primary.toLowerCase();
+
+    // Many European/UK/Nordic users run Chrome with default "en-US" UI language while their OS & Excel
+    // use dd/mm/yyyy. Check secondary browser languages and timezone before assuming US mm/dd/yyyy.
+    if (!primary || primaryLower === 'en-us' || primaryLower === 'en') {
+      const secondaryRegional = navLangs.find((l) => {
+        const low = l.toLowerCase();
+        return low !== 'en-us' && low !== 'en' && low.includes('-');
+      });
+      if (secondaryRegional) {
+        const fmt = localeToShortDateFormat(secondaryRegional);
+        if (fmt) return fmt;
+      }
+
+      const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || '';
+      if (
+        tz.startsWith('Europe/') ||
+        tz.startsWith('Australia/') ||
+        tz.startsWith('Africa/') ||
+        tz.startsWith('Atlantic/') ||
+        tz === 'Pacific/Auckland'
+      ) {
+        return 'dd/mm/yyyy';
+      }
+      return 'mm/dd/yyyy';
+    }
+
+    return localeToShortDateFormat(primary) || 'dd/mm/yyyy';
+  } catch {
+    return 'dd/mm/yyyy';
+  }
+};
+
+/**
+ * Scans a worksheet for explicit custom date formats or unambiguous text dates (e.g. "30/05/2004")
+ * so Excel's built-in locale-dependent Short Date cells (numFmtId=14) display consistently with the file.
+ */
+const inferWorkbookShortDateFormat = (sheet: XLSX.WorkSheet, fallbackNF: string): string => {
+  const counts = new Map<string, number>();
+  const bump = (fmt: string, weight = 1) => {
+    counts.set(fmt, (counts.get(fmt) || 0) + weight);
+  };
+
+  for (const key of Object.keys(sheet)) {
+    if (key.startsWith('!')) continue;
+    const cell = sheet[key] as XLSX.CellObject | undefined;
+    if (!cell || cell.v === undefined || cell.v === null) continue;
+
+    // 1. Explicit custom date number formats in the same workbook
+    if (cell.t === 'n' && typeof cell.z === 'string') {
+      const z = cell.z.trim();
+      if (z && z !== 'm/d/yy' && z !== 'm/d/yy h:mm' && isExcelDateFormat(z)) {
+        const base = z
+          .split(';')[0]
+          .replace(/\[[^\]]*\]/g, '')
+          .replace(/\\([\/\-.])/g, '$1')
+          .trim();
+        if (
+          /^(d{1,2}|m{1,2}|y{4})([\/\-.])(d{1,2}|m{1,2})\2(d{1,2}|y{4})$/i.test(base)
+        ) {
+          bump(base, 2);
+        }
+      }
+    }
+
+    // 2. Unambiguous text date strings (e.g. "30/05/2004" where first part > 12 proves dd/mm/yyyy)
+    if (cell.t === 's' && typeof cell.v === 'string') {
+      const trimmed = cell.v.trim();
+      const dmyOrMdy = trimmed.match(/^(\d{1,2})([\/\-.])(\d{1,2})\2(\d{4})$/);
+      if (dmyOrMdy) {
+        const p1 = Number(dmyOrMdy[1]);
+        const sep = dmyOrMdy[2];
+        const p2 = Number(dmyOrMdy[3]);
+        if (p1 > 12 && p1 <= 31 && p2 >= 1 && p2 <= 12) {
+          bump(`dd${sep}mm${sep}yyyy`, 2);
+        } else if (p2 > 12 && p2 <= 31 && p1 >= 1 && p1 <= 12) {
+          bump(`mm${sep}dd${sep}yyyy`, 2);
+        }
+      } else {
+        const ymd = trimmed.match(/^(\d{4})([\/\-.])(\d{1,2})\2(\d{1,2})$/);
+        if (ymd) {
+          bump(`yyyy${ymd[2]}mm${ymd[2]}dd`, 2);
+        }
+      }
+    }
+  }
+
+  let bestFmt = fallbackNF;
+  let bestCount = 0;
+  for (const [fmt, count] of counts.entries()) {
+    if (count > bestCount) {
+      bestCount = count;
+      bestFmt = fmt;
+    }
+  }
+  return bestFmt;
+};
+
 /**
  * Extracts an untouched RawCellValue directly from a SheetJS cell object.
- * Never reformats dates, strips leading zeros, trims whitespace, or coerces types.
+ * - Text cells (CSV or Excel string cells) are preserved 100% character-for-character.
+ * - Excel numeric cells keep their exact raw serial value and number format (z) untouched for lossless export,
+ *   while fixing SheetJS's US "m/d/yy" default on built-in numFmtId=14/22 and dotted "dd.mm.yyyy" display text.
  */
-const extractRawCell = (cell: XLSX.CellObject | undefined): RawCellValue | null => {
+const extractRawCell = (
+  cell: XLSX.CellObject | undefined,
+  options?: { shortDateNF?: string; isDate1904?: boolean }
+): RawCellValue | null => {
   if (!cell || cell.t === 'z' || cell.v === undefined || cell.v === null) return null;
   if (cell.t === 's' && cell.v === '') return null;
+
+  const t = (cell.t as RawCellValue['t']) || 's';
+  let v = cell.v as RawCellValue['v'];
+  const z = cell.z !== undefined ? String(cell.z) : undefined;
+  let w = cell.w !== undefined ? String(cell.w) : undefined;
+
+  if (t === 'n' && typeof v === 'number' && z) {
+    const isDate1904 = Boolean(options?.isDate1904);
+    const shortDateNF = options?.shortDateNF || 'dd/mm/yyyy';
+
+    if (z === 'm/d/yy') {
+      // Built-in Excel numFmtId=14 (locale-dependent Short Date): format display text using the
+      // resolved local/in-file Short Date format while keeping z="m/d/yy" (numFmtId=14) untouched for export
+      try {
+        w = XLSX.SSF.format(escapeSsfDateDots(shortDateNF), v, { date1904: isDate1904 });
+      } catch {
+        // Keep existing w if SSF throws
+      }
+    } else if (z === 'm/d/yy h:mm') {
+      // Built-in Excel numFmtId=22 (locale-dependent Short Date + Time)
+      try {
+        w = XLSX.SSF.format(escapeSsfDateDots(`${shortDateNF} hh:mm`), v, { date1904: isDate1904 });
+      } catch {
+        // Keep existing w if SSF throws
+      }
+    } else if (w === undefined && isExcelDateFormat(z)) {
+      // Fix SheetJS bug where dotted formats like "dd.mm.yyyy" leave cell.w undefined (falling back to serial number)
+      try {
+        w = XLSX.SSF.format(escapeSsfDateDots(z), v, { date1904: isDate1904 });
+      } catch {
+        // Fallback to raw serial string if unparseable custom format
+      }
+    }
+
+    // If source workbook uses Mac Excel's 1904 epoch, normalize date serials to standard 1900 epoch
+    // so merging a 1904 workbook with 1900 workbooks outputs the exact same calendar date in Excel
+    if (isDate1904 && isExcelDateFormat(z)) {
+      v = v + 1462;
+    }
+  }
+
   const raw: RawCellValue = {
-    t: (cell.t as RawCellValue['t']) || 's',
-    v: cell.v as RawCellValue['v'],
-    ...(cell.z !== undefined ? { z: String(cell.z) } : {}),
-    ...(cell.w !== undefined ? { w: String(cell.w) } : {}),
+    t,
+    v,
+    ...(z !== undefined ? { z } : {}),
+    ...(w !== undefined ? { w } : {}),
   };
   return Object.freeze(raw);
 };
@@ -250,6 +448,11 @@ export const parseSpreadsheetFile = async (file: File): Promise<UploadedSpreadsh
     const sheet = workbook.Sheets[firstSheetName];
     const rowMetadata = sheet['!rows'] || [];
     const sheetRange = sheet['!ref'] ? XLSX.utils.decode_range(sheet['!ref']) : null;
+    const isDate1904 = Boolean((workbook.Workbook?.WBProps as { date1904?: boolean } | undefined)?.date1904);
+    const resolvedShortDateNF =
+      fileType === 'csv'
+        ? 'dd/mm/yyyy'
+        : inferWorkbookShortDateFormat(sheet, detectBrowserShortDateFormat());
 
     if (!sheetRange) {
       return {
@@ -277,7 +480,10 @@ export const parseSpreadsheetFile = async (file: File): Promise<UploadedSpreadsh
 
     const getCellAt = (r: number, c: number): RawCellValue | null => {
       const addr = XLSX.utils.encode_cell({ r, c });
-      return extractRawCell(sheet[addr]);
+      return extractRawCell(sheet[addr], {
+        shortDateNF: resolvedShortDateNF,
+        isDate1904,
+      });
     };
 
     const rangeStartRow = sheetRange.s.r;

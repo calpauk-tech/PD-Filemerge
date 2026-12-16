@@ -561,6 +561,17 @@ const App: React.FC = () => {
     });
   }, []);
 
+  const handleSetExcludeRecords = useCallback((recordIds: string[], exclude: boolean) => {
+    setExcludedRecordIds((prev) => {
+      const next = new Set(prev);
+      for (const id of recordIds) {
+        if (exclude) next.add(id);
+        else next.delete(id);
+      }
+      return next;
+    });
+  }, []);
+
   const handleExcludeExtraDuplicates = useCallback(() => {
     setExcludedRecordIds((prev) => {
       const next = new Set(prev);
@@ -715,6 +726,7 @@ const App: React.FC = () => {
               onToggleTrimOuterWhitespace={setTrimOuterWhitespace}
               onUpdateDupConfig={setDupConfig}
               onToggleExcludeRecord={handleToggleExcludeRecord}
+              onSetExcludeRecords={handleSetExcludeRecords}
               onExcludeExtraDuplicates={handleExcludeExtraDuplicates}
               onKeepAllRows={handleKeepAllRows}
               onRenameMasterColumn={handleRenameMasterColumn}
