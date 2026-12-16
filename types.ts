@@ -133,14 +133,15 @@ export interface MergedRowWithLineage {
   readonly rawCellsByMasterId: Readonly<Record<string, RawCellValue | null>>;
 }
 
-export type DuplicateMatchReason = 'email' | 'employee_id' | 'full_name';
+export type DuplicateMatchKind = 'column' | 'full_name';
 
 export interface DuplicateDetectionConfig {
-  checkEmail: boolean;
-  checkEmployeeId: boolean;
+  /** Master column IDs actively checked for duplicates (Email auto-selected by default when detected) */
+  checkedColumnIds: string[];
+  /** Optional combined First + Last Name (or Full Name) duplicate check */
   checkFullName: boolean;
+  /** Helper auto-detected IDs for identity previews and Full Name checks */
   emailColumnId: string | null;
-  employeeIdColumnId: string | null;
   firstNameColumnId: string | null;
   lastNameColumnId: string | null;
   fullNameColumnId: string | null;
@@ -148,7 +149,12 @@ export interface DuplicateDetectionConfig {
 
 export interface DuplicateGroup {
   groupId: string;
-  reason: DuplicateMatchReason;
+  kind: DuplicateMatchKind;
+  /** Master column IDs whose values caused this duplicate match (used to highlight offending cells) */
+  columnIds: string[];
+  /** Display name of the field, e.g. "Email", "S.ID", "Full Name" */
+  fieldName: string;
+  /** Concise label shown in Review UI & Excluded Employees sheet, e.g. "Duplicate Email", "Duplicate S.ID" */
   reasonLabel: string;
   matchValue: string;
   records: MergedRowWithLineage[];

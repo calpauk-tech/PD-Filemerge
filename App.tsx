@@ -158,11 +158,9 @@ const App: React.FC = () => {
 
   // Duplicate review state
   const [dupConfig, setDupConfig] = useState<DuplicateDetectionConfig>({
-    checkEmail: false,
-    checkEmployeeId: false,
+    checkedColumnIds: [],
     checkFullName: false,
     emailColumnId: null,
-    employeeIdColumnId: null,
     firstNameColumnId: null,
     lastNameColumnId: null,
     fullNameColumnId: null,
@@ -228,8 +226,8 @@ const App: React.FC = () => {
   }, [rawMergedRows, masterColumns, trimOuterWhitespace]);
 
   const duplicateGroups = useMemo(
-    () => detectDuplicateGroups(mergedRows, dupConfig),
-    [mergedRows, dupConfig]
+    () => detectDuplicateGroups(mergedRows, masterColumns, dupConfig),
+    [mergedRows, masterColumns, dupConfig]
   );
 
   // --- Step 1 Handlers ---
@@ -536,7 +534,19 @@ const App: React.FC = () => {
   }, [files, masterColumns, syncMappingsForFiles]);
 
   const handleContinueToReview = useCallback(() => {
-    setDupConfig(detectDefaultDuplicateConfig(masterColumns));
+    setDupConfig((prev) => {
+      const validIds = new Set(masterColumns.map((m) => m.id));
+      const keptCheckedIds = prev.checkedColumnIds.filter((id) => validIds.has(id));
+      const defaults = detectDefaultDuplicateConfig(masterColumns);
+      if (keptCheckedIds.length > 0 || prev.checkFullName) {
+        return {
+          ...defaults,
+          checkedColumnIds: keptCheckedIds,
+          checkFullName: prev.checkFullName,
+        };
+      }
+      return defaults;
+    });
     setCurrentStep('review_export');
     setMaxReachedStep((m) => Math.max(m, 3));
   }, [masterColumns]);
@@ -573,6 +583,7 @@ const App: React.FC = () => {
       return exportMergedWorkbookXlsx({
         mergedRows,
         excludedRecordIds,
+        duplicateGroups,
         files,
         masterColumns,
         mappings,
@@ -588,6 +599,7 @@ const App: React.FC = () => {
     [
       mergedRows,
       excludedRecordIds,
+      duplicateGroups,
       files,
       masterColumns,
       mappings,
@@ -609,13 +621,16 @@ const App: React.FC = () => {
         if (hasCollisions) return;
         setDupConfig((prev) => {
           const validIds = new Set(masterColumns.map((m) => m.id));
-          if (
-            (prev.emailColumnId && validIds.has(prev.emailColumnId)) ||
-            (prev.employeeIdColumnId && validIds.has(prev.employeeIdColumnId))
-          ) {
-            return prev;
+          const keptCheckedIds = prev.checkedColumnIds.filter((id) => validIds.has(id));
+          const defaults = detectDefaultDuplicateConfig(masterColumns);
+          if (keptCheckedIds.length > 0 || prev.checkFullName) {
+            return {
+              ...defaults,
+              checkedColumnIds: keptCheckedIds,
+              checkFullName: prev.checkFullName,
+            };
           }
-          return detectDefaultDuplicateConfig(masterColumns);
+          return defaults;
         });
       }
       setCurrentStep(targetStep);
@@ -625,10 +640,10 @@ const App: React.FC = () => {
 
   return (
     <div className="min-h-screen font-sans flex flex-col bg-gray-50 text-gray-800">
-      <div className="container mx-auto px-4 py-8 flex-grow flex flex-col">
+      <div className="w-full max-w-[1600px] mx-auto px-4 sm:px-6 lg:px-8 py-8 flex-grow flex flex-col">
         <PageHeader />
 
-        <div className="my-10 max-w-5xl mx-auto w-full">
+        <div className="my-10 max-w-6xl mx-auto w-full">
           <Stepper
             current={getStepIndex(currentStep)}
             maxReached={maxReachedStep}
@@ -636,7 +651,7 @@ const App: React.FC = () => {
           />
         </div>
 
-        <main className="max-w-7xl mx-auto w-full flex-grow">
+        <main className="w-full mx-auto flex-grow">
           {currentStep === 'upload' && (
             <BatchUploadStep
               files={files}

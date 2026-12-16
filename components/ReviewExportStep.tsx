@@ -33,6 +33,7 @@ import {
   normalizeHeader,
   splitOuterWhitespace,
 } from '../utils/spreadsheetEngine';
+import { ScrollableTableContainer } from './ScrollableTableContainer';
 
 interface ReviewExportStepProps {
   files: UploadedSpreadsheet[];
@@ -52,7 +53,9 @@ interface ReviewExportStepProps {
   onExcludeExtraDuplicates: () => void;
   onKeepAllRows: () => void;
   onRenameMasterColumn: (id: string, newName: string) => void;
-  onExportXlsx: (outputFileName: string) => Promise<{ exportedRowCount: number; downloadedName: string }>;
+  onExportXlsx: (
+    outputFileName: string
+  ) => Promise<{ exportedRowCount: number; excludedRowCount: number; downloadedName: string }>;
   onBack: () => void;
   onStartOver: () => void;
 }
@@ -125,14 +128,20 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
   const todayStr = new Date().toISOString().split('T')[0];
   const [outputFileName, setOutputFileName] = useState(`Planday_Merged_Employees_${todayStr}`);
   const [showRenamePanel, setShowRenamePanel] = useState(false);
-  const [showDuplicatesPanel, setShowDuplicatesPanel] = useState(duplicateGroups.length > 0);
+  const [showDuplicatesPanel, setShowDuplicatesPanel] = useState(true);
+  const [dupFieldSearch, setDupFieldSearch] = useState('');
+  const [dupReasonFilter, setDupReasonFilter] = useState<string>('ALL');
   const [highlightSpaces, setHighlightSpaces] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
   const [fileFilter, setFileFilter] = useState<string>('ALL');
   const [rowStatusFilter, setRowStatusFilter] = useState<'all' | 'duplicates' | 'whitespace' | 'excluded'>('all');
   const [page, setPage] = useState(1);
   const [isExporting, setIsExporting] = useState(false);
-  const [exportSuccess, setExportSuccess] = useState<{ downloadedName: string; count: number } | null>(null);
+  const [exportSuccess, setExportSuccess] = useState<{
+    downloadedName: string;
+    count: number;
+    excludedCount: number;
+  } | null>(null);
 
   const validFiles = useMemo(
     () => files.filter((f) => !f.parseError && f.columns.length > 0),
@@ -153,15 +162,85 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
     [mergedRows, masterColumns]
   );
 
-  const duplicateRecordIdSet = useMemo(() => {
-    const set = new Set<string>();
+  // Per-record duplicate metadata: exact labels ("Duplicate Email", "Duplicate S.ID") + offending column IDs
+  const duplicateInfoByRecordId = useMemo(() => {
+    const map = new Map<string, { labels: string[]; errorColIds: Set<string> }>();
     for (const grp of duplicateGroups) {
       for (const rec of grp.records) {
-        set.add(rec.recordId);
+        let entry = map.get(rec.recordId);
+        if (!entry) {
+          entry = { labels: [], errorColIds: new Set<string>() };
+          map.set(rec.recordId, entry);
+        }
+        if (!entry.labels.includes(grp.reasonLabel)) {
+          entry.labels.push(grp.reasonLabel);
+        }
+        for (const colId of grp.columnIds) {
+          entry.errorColIds.add(colId);
+        }
       }
     }
-    return set;
+    return map;
   }, [duplicateGroups]);
+
+  const duplicateRecordIdSet = useMemo(
+    () => new Set<string>(duplicateInfoByRecordId.keys()),
+    [duplicateInfoByRecordId]
+  );
+
+  const duplicateReasonCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const grp of duplicateGroups) {
+      counts.set(grp.reasonLabel, (counts.get(grp.reasonLabel) || 0) + 1);
+    }
+    return Array.from(counts.entries());
+  }, [duplicateGroups]);
+
+  const visibleDuplicateGroups = useMemo(() => {
+    if (dupReasonFilter === 'ALL') return duplicateGroups;
+    const filtered = duplicateGroups.filter((g) => g.reasonLabel === dupReasonFilter);
+    return filtered.length > 0 ? filtered : duplicateGroups;
+  }, [duplicateGroups, dupReasonFilter]);
+
+  const activeDuplicateFieldLabels = useMemo(() => {
+    const nameById = new Map<string, string>(masterColumns.map((c) => [c.id, c.name]));
+    const labels: string[] = [];
+    for (const id of dupConfig.checkedColumnIds) {
+      const name = nameById.get(id);
+      if (name) labels.push(name);
+    }
+    if (dupConfig.checkFullName) {
+      labels.push('Full Name');
+    }
+    return labels;
+  }, [masterColumns, dupConfig]);
+
+  const toggleDuplicateColumn = (colId: string) => {
+    const exists = dupConfig.checkedColumnIds.includes(colId);
+    const nextIds = exists
+      ? dupConfig.checkedColumnIds.filter((id) => id !== colId)
+      : [...dupConfig.checkedColumnIds, colId];
+    onUpdateDupConfig({
+      ...dupConfig,
+      checkedColumnIds: nextIds,
+    });
+    setDupReasonFilter('ALL');
+  };
+
+  const canCheckFullName = Boolean(
+    (dupConfig.firstNameColumnId &&
+      dupConfig.lastNameColumnId &&
+      masterColumns.some((c) => c.id === dupConfig.firstNameColumnId) &&
+      masterColumns.some((c) => c.id === dupConfig.lastNameColumnId)) ||
+      (dupConfig.fullNameColumnId &&
+        masterColumns.some((c) => c.id === dupConfig.fullNameColumnId))
+  );
+
+  const filteredDupFieldColumns = useMemo(() => {
+    const q = dupFieldSearch.trim().toLowerCase();
+    if (!q) return masterColumns;
+    return masterColumns.filter((mc) => mc.name.toLowerCase().includes(q));
+  }, [masterColumns, dupFieldSearch]);
 
   // Validate master column names before export
   const headerValidation = useMemo(() => {
@@ -224,7 +303,7 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
   }, [filteredRows, safePage]);
 
   const handleExportClick = async () => {
-    if (headerValidation.hasErrors || exportedRowCount === 0 || isExporting) return;
+    if (headerValidation.hasErrors || (exportedRowCount === 0 && excludedRecordIds.size === 0) || isExporting) return;
     setIsExporting(true);
     setExportSuccess(null);
     try {
@@ -232,6 +311,7 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
       setExportSuccess({
         downloadedName: result.downloadedName,
         count: result.exportedRowCount,
+        excludedCount: result.excludedRowCount,
       });
     } finally {
       setIsExporting(false);
@@ -239,7 +319,7 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
   };
 
   return (
-    <div className="bg-white p-8 rounded-xl shadow-lg border border-gray-200 max-w-7xl mx-auto">
+    <div className="bg-white p-6 sm:p-8 rounded-xl shadow-lg border border-gray-200 w-full mx-auto">
       {/* Header */}
       <div className="flex flex-col md:flex-row md:items-start md:justify-between gap-4 mb-6">
         <div>
@@ -271,7 +351,7 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
           </p>
           <p className="text-xs text-gray-500 mt-0.5 tabular-nums">
             {excludedRecordIds.size > 0
-              ? `${excludedRecordIds.size} duplicate${excludedRecordIds.size === 1 ? '' : 's'} excluded`
+              ? `${excludedRecordIds.size} excluded (saved to separate sheet)`
               : `From ${mergedRows.length.toLocaleString()} total rows`}
           </p>
         </div>
@@ -374,9 +454,17 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
             <span className="text-sm font-bold text-gray-900">
               Duplicate Employee Review ({duplicateGroups.length} flagged group{duplicateGroups.length === 1 ? '' : 's'})
             </span>
+            <span className="text-xs text-gray-500">
+              · Checking:{' '}
+              <strong className="text-gray-700">
+                {activeDuplicateFieldLabels.length > 0
+                  ? activeDuplicateFieldLabels.join(', ')
+                  : 'No fields selected'}
+              </strong>
+            </span>
             {excludedRecordIds.size > 0 && (
               <span className="text-xs font-semibold text-blue-700 tabular-nums">
-                · {excludedRecordIds.size} row{excludedRecordIds.size === 1 ? '' : 's'} marked excluded
+                · {excludedRecordIds.size} row{excludedRecordIds.size === 1 ? '' : 's'} excluded (exported to Excluded Employees sheet)
               </span>
             )}
           </div>
@@ -389,136 +477,187 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
 
         {showDuplicatesPanel && (
           <div className="p-5 border-t border-gray-200 bg-white">
-            {/* Duplicate Detection Controls */}
-            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-4 mb-4 border-b border-gray-100">
-              <div className="flex flex-wrap items-center gap-4 text-xs">
-                <label className="inline-flex items-center gap-2 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={dupConfig.checkEmail}
-                    onChange={(e) =>
-                      onUpdateDupConfig({ ...dupConfig, checkEmail: e.target.checked })
-                    }
-                  />
-                  <span className="font-medium text-gray-700">Email:</span>
-                  <select
-                    value={dupConfig.emailColumnId || ''}
-                    onChange={(e) =>
-                      onUpdateDupConfig({
-                        ...dupConfig,
-                        emailColumnId: e.target.value || null,
-                        checkEmail: Boolean(e.target.value),
-                      })
-                    }
-                    className="border border-gray-300 rounded px-2 py-1 text-xs"
-                  >
-                    <option value="">None</option>
-                    {masterColumns.map((mc) => (
-                      <option key={mc.id} value={mc.id}>
-                        {mc.name}
-                      </option>
-                    ))}
-                  </select>
-                </label>
+            {/* Multi-Field Duplicate Detection Selector */}
+            <div className="pb-4 mb-4 border-b border-gray-100">
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 mb-3">
+                <div>
+                  <h4 className="text-xs font-bold text-gray-800">
+                    Fields to Check for Duplicates
+                  </h4>
+                  <p className="text-xs text-gray-500 mt-0.5">
+                    Select any columns besides Email (e.g. S.ID, Payroll ID, Phone) to flag matching values across or within files.
+                  </p>
+                </div>
 
-                <label className="inline-flex items-center gap-2 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={dupConfig.checkEmployeeId}
-                    onChange={(e) =>
-                      onUpdateDupConfig({ ...dupConfig, checkEmployeeId: e.target.checked })
-                    }
-                  />
-                  <span className="font-medium text-gray-700">ID:</span>
-                  <select
-                    value={dupConfig.employeeIdColumnId || ''}
-                    onChange={(e) =>
-                      onUpdateDupConfig({
-                        ...dupConfig,
-                        employeeIdColumnId: e.target.value || null,
-                        checkEmployeeId: Boolean(e.target.value),
-                      })
-                    }
-                    className="border border-gray-300 rounded px-2 py-1 text-xs"
-                  >
-                    <option value="">None</option>
-                    {masterColumns.map((mc) => (
-                      <option key={mc.id} value={mc.id}>
-                        {mc.name}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-
-                <label className="inline-flex items-center gap-2 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={dupConfig.checkFullName}
-                    onChange={(e) =>
-                      onUpdateDupConfig({ ...dupConfig, checkFullName: e.target.checked })
-                    }
-                  />
-                  <span className="font-medium text-gray-700">Full Name match</span>
-                </label>
-              </div>
-
-              {duplicateGroups.length > 0 && (
-                <div className="flex items-center gap-2 shrink-0">
-                  <button
-                    type="button"
-                    onClick={onExcludeExtraDuplicates}
-                    className="px-3 py-1.5 text-xs font-semibold text-amber-800 bg-amber-50 border border-amber-200 hover:bg-amber-100 rounded-md transition-colors whitespace-nowrap"
-                  >
-                    Keep First Copy Only
-                  </button>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {masterColumns.length > 10 && (
+                    <div className="relative">
+                      <Search className="w-3.5 h-3.5 text-gray-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type="text"
+                        value={dupFieldSearch}
+                        onChange={(e) => setDupFieldSearch(e.target.value)}
+                        placeholder="Filter fields..."
+                        className="pl-7 pr-2.5 py-1 text-xs border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500 w-40"
+                      />
+                    </div>
+                  )}
+                  {duplicateGroups.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={onExcludeExtraDuplicates}
+                      className="px-3 py-1.5 text-xs font-semibold text-amber-800 bg-amber-50 border border-amber-200 hover:bg-amber-100 rounded-md transition-colors whitespace-nowrap"
+                    >
+                      Keep First Copy Only
+                    </button>
+                  )}
                   {excludedRecordIds.size > 0 && (
                     <button
                       type="button"
                       onClick={onKeepAllRows}
                       className="px-3 py-1.5 text-xs font-semibold text-gray-700 bg-white border border-gray-300 hover:bg-gray-50 rounded-md transition-colors whitespace-nowrap"
                     >
-                      Restore All Rows
+                      Restore All Excluded ({excludedRecordIds.size})
                     </button>
                   )}
                 </div>
-              )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {filteredDupFieldColumns.map((mc) => {
+                  const isChecked = dupConfig.checkedColumnIds.includes(mc.id);
+                  return (
+                    <label
+                      key={mc.id}
+                      className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border text-xs font-medium cursor-pointer transition-colors select-none ${
+                        isChecked
+                          ? 'bg-blue-50 border-blue-400 text-blue-900 font-semibold'
+                          : 'bg-white border-gray-200 text-gray-700 hover:bg-gray-50 hover:border-gray-300'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={isChecked}
+                        onChange={() => toggleDuplicateColumn(mc.id)}
+                        className="rounded border-gray-300 text-blue-600 focus:ring-blue-500"
+                      />
+                      <span>{mc.name || 'Untitled'}</span>
+                    </label>
+                  );
+                })}
+
+                {canCheckFullName && (
+                  <label
+                    className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border text-xs font-medium cursor-pointer transition-colors select-none ${
+                      dupConfig.checkFullName
+                        ? 'bg-blue-50 border-blue-400 text-blue-900 font-semibold'
+                        : 'bg-white border-gray-200 text-gray-700 hover:bg-gray-50 hover:border-gray-300'
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={dupConfig.checkFullName}
+                      onChange={(e) => {
+                        onUpdateDupConfig({ ...dupConfig, checkFullName: e.target.checked });
+                        setDupReasonFilter('ALL');
+                      }}
+                      className="rounded border-gray-300 text-blue-600 focus:ring-blue-500"
+                    />
+                    <span>Full Name (First + Last)</span>
+                  </label>
+                )}
+              </div>
             </div>
+
+            {/* Duplicate Type Filter Strip when multiple field types produce duplicates */}
+            {duplicateReasonCounts.length > 1 && (
+              <div className="flex flex-wrap items-center gap-2 mb-4">
+                <span className="text-xs font-semibold text-gray-500">Filter flagged type:</span>
+                <button
+                  type="button"
+                  onClick={() => setDupReasonFilter('ALL')}
+                  className={`px-2.5 py-1 text-xs font-semibold rounded-md border transition-colors ${
+                    dupReasonFilter === 'ALL'
+                      ? 'bg-gray-900 text-white border-gray-900'
+                      : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50'
+                  }`}
+                >
+                  All ({duplicateGroups.length})
+                </button>
+                {duplicateReasonCounts.map(([reasonLabel, count]) => (
+                  <button
+                    key={reasonLabel}
+                    type="button"
+                    onClick={() => setDupReasonFilter(reasonLabel)}
+                    className={`px-2.5 py-1 text-xs font-semibold rounded-md border transition-colors tabular-nums ${
+                      dupReasonFilter === reasonLabel
+                        ? 'bg-red-600 text-white border-red-600'
+                        : 'bg-red-50/70 text-red-800 border-red-200 hover:bg-red-50'
+                    }`}
+                  >
+                    {reasonLabel} ({count})
+                  </button>
+                ))}
+              </div>
+            )}
 
             {duplicateGroups.length === 0 ? (
               <div className="py-4 text-center text-sm text-gray-500">
-                No potential duplicates found using the active detection rules.
+                {activeDuplicateFieldLabels.length === 0
+                  ? 'Select at least one column above to scan for duplicate employees.'
+                  : `No duplicates found across ${activeDuplicateFieldLabels.join(', ')}.`}
               </div>
             ) : (
-              <div className="space-y-4 max-h-[360px] overflow-y-auto pr-1">
-                {duplicateGroups.map((group) => {
-                  const previewCols = masterColumns.slice(0, 6);
+              <div className="space-y-4 max-h-[420px] overflow-y-auto pr-1">
+                {visibleDuplicateGroups.map((group) => {
+                  // Always ensure the duplicate column(s) appear in the group preview table
+                  const groupColIdSet = new Set(group.columnIds);
+                  const priorityCols = masterColumns.filter((c) => groupColIdSet.has(c.id));
+                  const otherCols = masterColumns
+                    .filter((c) => !groupColIdSet.has(c.id))
+                    .slice(0, Math.max(4, 7 - priorityCols.length));
+                  const previewCols = [...priorityCols, ...otherCols];
+
                   return (
                     <div
                       key={group.groupId}
-                      className="border border-amber-200 rounded-lg overflow-hidden"
+                      className="border border-red-200 rounded-lg overflow-hidden"
                     >
-                      <div className="px-4 py-2 bg-amber-50/70 border-b border-amber-200 flex items-center justify-between gap-2 text-xs">
-                        <div>
-                          <span className="font-bold text-amber-900">{group.matchValue}</span>
-                          <span className="mx-2 text-amber-400">·</span>
-                          <span className="text-amber-800">{group.reasonLabel}</span>
-                          <span className="mx-2 text-amber-400">·</span>
-                          <span className="text-amber-800 tabular-nums">
+                      <div className="px-4 py-2.5 bg-red-50/60 border-b border-red-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="inline-flex items-center px-2 py-0.5 rounded bg-red-100 text-red-800 font-bold border border-red-200">
+                            {group.reasonLabel}
+                          </span>
+                          <span className="font-bold text-gray-900 font-mono">
+                            {group.matchValue}
+                          </span>
+                          <span className="text-gray-400">·</span>
+                          <span className="text-red-800 font-medium tabular-nums">
                             {group.records.length} occurrences
                           </span>
                         </div>
                       </div>
-                      <div className="overflow-x-auto">
-                        <table className="w-full text-left text-xs">
+                      <ScrollableTableContainer>
+                        <table className="w-full min-w-[760px] text-left text-xs">
                           <thead className="bg-gray-50 border-b border-gray-100">
                             <tr>
-                              <th className="py-2 px-3 font-semibold text-gray-600 w-24">Include</th>
+                              <th className="py-2 px-3 font-semibold text-gray-600 w-28">Master Export</th>
                               <th className="py-2 px-3 font-semibold text-gray-600">Source File &amp; Row</th>
-                              {previewCols.map((col) => (
-                                <th key={col.id} className="py-2 px-3 font-semibold text-gray-600">
-                                  {col.name}
-                                </th>
-                              ))}
+                              {previewCols.map((col) => {
+                                const isErrorCol = groupColIdSet.has(col.id);
+                                return (
+                                  <th
+                                    key={col.id}
+                                    className={`py-2 px-3 font-semibold whitespace-nowrap ${
+                                      isErrorCol
+                                        ? 'text-red-800 bg-red-50/70'
+                                        : 'text-gray-600'
+                                    }`}
+                                  >
+                                    {col.name}
+                                  </th>
+                                );
+                              })}
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-gray-100">
@@ -540,8 +679,12 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
                                         checked={!isExcluded}
                                         onChange={() => onToggleExcludeRecord(rec.recordId)}
                                       />
-                                      <span className="no-underline text-[11px] font-medium text-gray-700">
-                                        {isExcluded ? 'Excluded' : 'Keep'}
+                                      <span
+                                        className={`no-underline text-[11px] font-semibold ${
+                                          isExcluded ? 'text-red-600' : 'text-gray-700'
+                                        }`}
+                                      >
+                                        {isExcluded ? 'Excluded' : 'Include'}
                                       </span>
                                     </label>
                                   </td>
@@ -553,12 +696,17 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
                                   </td>
                                   {previewCols.map((col) => {
                                     const val = rec.valuesByMasterId[col.id] || '';
+                                    const isErrorCol = groupColIdSet.has(col.id);
                                     const hasSpace = highlightSpaces && hasOuterWhitespace(val);
                                     return (
                                       <td
                                         key={col.id}
-                                        className={`py-2 px-3 text-gray-600 max-w-[180px] truncate ${
-                                          hasSpace ? 'bg-amber-50/90' : ''
+                                        className={`py-2 px-3 max-w-[200px] truncate ${
+                                          isErrorCol
+                                            ? 'bg-red-50/90 text-red-900 font-semibold'
+                                            : hasSpace
+                                              ? 'bg-amber-50/90 text-gray-600'
+                                              : 'text-gray-600'
                                         }`}
                                         title={renderWhitespaceTooltip(val)}
                                       >
@@ -574,7 +722,7 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
                             })}
                           </tbody>
                         </table>
-                      </div>
+                      </ScrollableTableContainer>
                     </div>
                   );
                 })}
@@ -671,7 +819,7 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
               </span>
             </h3>
             <p className="text-xs text-gray-500">
-              The "Source Origin" column below is shown for visual verification only — it is exported separately on Sheet 2 (Source Traceability).
+              Uncheck any employee to exclude them from Sheet 1 (they will be saved with full row info and highlighted duplicate errors on the Excluded Employees sheet). Source Origin is exported separately on the Source Traceability sheet.
             </p>
           </div>
 
@@ -770,13 +918,16 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
         </div>
 
         <div className="border border-gray-200 rounded-xl overflow-hidden">
-          <div className="max-h-[440px] overflow-auto">
+          <ScrollableTableContainer maxHeightClass="max-h-[460px] overflow-y-auto">
             <table className="w-full text-left text-xs border-collapse">
               <thead className="bg-gray-50 sticky top-0 border-b border-gray-200 z-10">
                 <tr>
+                  <th className="py-2.5 px-3 font-semibold text-gray-600 w-16 text-center whitespace-nowrap">
+                    Include
+                  </th>
                   <th className="py-2.5 px-3 font-semibold text-gray-500 w-12 text-right">#</th>
                   <th className="py-2.5 px-3 font-semibold text-gray-600 bg-gray-100/70 border-r border-gray-200 whitespace-nowrap">
-                    Source Origin (Sheet 2)
+                    Source Origin &amp; Flags
                   </th>
                   {masterColumns.map((col) => (
                     <th
@@ -791,48 +942,93 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
               <tbody className="divide-y divide-gray-100">
                 {pageRows.map((row) => {
                   const isExcluded = excludedRecordIds.has(row.recordId);
-                  const isDuplicate = duplicateRecordIdSet.has(row.recordId);
+                  const dupInfo = duplicateInfoByRecordId.get(row.recordId);
+                  const isDuplicate = Boolean(dupInfo && dupInfo.labels.length > 0);
                   const rowHasSpaces = activeWhitespaceSummary.rowIds.has(row.recordId);
                   return (
                     <tr
                       key={row.recordId}
                       className={
                         isExcluded
-                          ? 'bg-gray-50 text-gray-400 line-through'
+                          ? 'bg-gray-50 text-gray-400'
                           : isDuplicate
-                            ? 'bg-amber-50/40 hover:bg-amber-50/70'
+                            ? 'bg-red-50/30 hover:bg-red-50/60'
                             : 'hover:bg-gray-50/80'
                       }
                     >
+                      <td className="py-2 px-3 text-center">
+                        <input
+                          type="checkbox"
+                          checked={!isExcluded}
+                          onChange={() => onToggleExcludeRecord(row.recordId)}
+                          title={
+                            isExcluded
+                              ? 'Excluded from Sheet 1 (will be saved in Excluded Employees sheet) — click to include'
+                              : 'Included in Master Export — uncheck to move to Excluded Employees sheet'
+                          }
+                          className="cursor-pointer"
+                        />
+                      </td>
                       <td className="py-2 px-3 text-right font-mono text-gray-400 tabular-nums">
                         {row.mergedRowNumber}
                       </td>
                       <td className="py-2 px-3 bg-gray-50/50 border-r border-gray-200 whitespace-nowrap">
-                        <span className="text-gray-700 font-medium" title={row.fileName}>
-                          {row.fileName.length > 26
-                            ? `${row.fileName.slice(0, 24)}…`
-                            : row.fileName}
-                        </span>
-                        <span className="text-gray-400 font-mono tabular-nums ml-1.5">
-                          R{row.originalRowNumber}
-                        </span>
-                        {isDuplicate && !isExcluded && (
-                          <span className="ml-1.5 text-amber-700 font-semibold">· Dup</span>
-                        )}
-                        {highlightSpaces && rowHasSpaces && !isExcluded && (
-                          <span className="ml-1.5 text-amber-700 font-semibold">· Spaces</span>
-                        )}
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span
+                            className={`font-medium ${
+                              isExcluded ? 'text-gray-400 line-through' : 'text-gray-700'
+                            }`}
+                            title={row.fileName}
+                          >
+                            {row.fileName.length > 26
+                              ? `${row.fileName.slice(0, 24)}…`
+                              : row.fileName}
+                          </span>
+                          <span className="text-gray-400 font-mono tabular-nums">
+                            R{row.originalRowNumber}
+                          </span>
+                          {isExcluded && (
+                            <span className="px-1.5 py-0.5 rounded bg-gray-200 text-gray-700 text-[10px] font-semibold">
+                              Excluded
+                            </span>
+                          )}
+                          {isDuplicate &&
+                            dupInfo!.labels.map((label) => (
+                              <span
+                                key={label}
+                                className="px-1.5 py-0.5 rounded bg-red-100 text-red-800 border border-red-200 text-[10px] font-semibold"
+                              >
+                                {label}
+                              </span>
+                            ))}
+                          {highlightSpaces && rowHasSpaces && !isExcluded && (
+                            <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-semibold">
+                              Spaces
+                            </span>
+                          )}
+                        </div>
                       </td>
                       {masterColumns.map((col) => {
                         const val = row.valuesByMasterId[col.id] || '';
                         const cellHasSpaces = highlightSpaces && hasOuterWhitespace(val);
+                        const isDupErrorCell = Boolean(dupInfo?.errorColIds.has(col.id));
                         return (
                           <td
                             key={col.id}
-                            className={`py-2 px-3 text-gray-800 max-w-[240px] truncate ${
-                              cellHasSpaces ? 'bg-amber-100/70 ring-1 ring-inset ring-amber-300/80' : ''
+                            className={`py-2 px-3 max-w-[240px] truncate ${
+                              isExcluded ? 'line-through text-gray-400' : 'text-gray-800'
+                            } ${
+                              isDupErrorCell
+                                ? 'bg-red-100/75 text-red-900 font-semibold ring-1 ring-inset ring-red-300/80'
+                                : cellHasSpaces
+                                  ? 'bg-amber-100/70 ring-1 ring-inset ring-amber-300/80'
+                                  : ''
                             }`}
-                            title={renderWhitespaceTooltip(val)}
+                            title={
+                              isDupErrorCell
+                                ? `${dupInfo!.labels.join(', ')} — ${renderWhitespaceTooltip(val)}`
+                                : renderWhitespaceTooltip(val)
+                            }
                           >
                             <WhitespaceHighlightedValue value={val} highlight={highlightSpaces} />
                           </td>
@@ -844,7 +1040,7 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
                 {pageRows.length === 0 && (
                   <tr>
                     <td
-                      colSpan={masterColumns.length + 2}
+                      colSpan={masterColumns.length + 3}
                       className="py-10 text-center text-sm text-gray-400"
                     >
                       No employee rows match the current filter.
@@ -853,7 +1049,7 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
                 )}
               </tbody>
             </table>
-          </div>
+          </ScrollableTableContainer>
 
           {/* Pagination Footer */}
           {totalPages > 1 && (
@@ -899,10 +1095,16 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
               <FileSpreadsheet className="w-5 h-5 text-blue-600 shrink-0" />
               <h3 className="text-base font-bold text-gray-900">Export Standardized Excel Workbook (.xlsx)</h3>
             </div>
-            <p className="text-xs text-gray-600 mb-3">
+            <p className="text-xs text-gray-600 mb-3 leading-relaxed">
               Sheet 1 (<strong>Employees</strong>): {exportedRowCount.toLocaleString()} clean employee rows across {masterColumns.length} finalized columns.
+              {excludedRecordIds.size > 0 && (
+                <>
+                  <span className="mx-1.5 text-gray-300">·</span>
+                  Sheet 2 (<strong>Excluded Employees</strong>): {excludedRecordIds.size.toLocaleString()} excluded employee row{excludedRecordIds.size === 1 ? '' : 's'} with full row info &amp; highlighted duplicate errors.
+                </>
+              )}
               <span className="mx-1.5 text-gray-300">·</span>
-              Sheet 2 (<strong>Source Traceability</strong>): Per-file mapping summary &amp; exact row-by-row source file lineage.
+              Sheet {excludedRecordIds.size > 0 ? '3' : '2'} (<strong>Source Traceability</strong>): Per-file mapping summary &amp; exact row-by-row source file lineage.
             </p>
             <div className="flex items-center gap-2 max-w-md">
               <label htmlFor="export-filename" className="text-xs font-semibold text-gray-700 whitespace-nowrap">
@@ -926,7 +1128,11 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
           <button
             type="button"
             onClick={handleExportClick}
-            disabled={headerValidation.hasErrors || exportedRowCount === 0 || isExporting}
+            disabled={
+              headerValidation.hasErrors ||
+              (exportedRowCount === 0 && excludedRecordIds.size === 0) ||
+              isExporting
+            }
             className="inline-flex items-center justify-center gap-2 bg-blue-600 text-white px-7 py-3 rounded-lg font-bold text-sm hover:bg-blue-700 disabled:bg-gray-300 disabled:text-gray-500 disabled:cursor-not-allowed shadow-sm transition-colors whitespace-nowrap shrink-0"
           >
             <Download className="w-4 h-4" />
@@ -947,7 +1153,11 @@ export const ReviewExportStep: React.FC<ReviewExportStepProps> = ({
               <CheckCircle2 className="w-4 h-4 text-green-600 shrink-0" />
               <span>
                 Exported <strong>{exportSuccess.downloadedName}</strong> locally with{' '}
-                <strong className="tabular-nums">{exportSuccess.count.toLocaleString()}</strong> standardized employee rows + Source Traceability sheet.
+                <strong className="tabular-nums">{exportSuccess.count.toLocaleString()}</strong> standardized employee rows
+                {exportSuccess.excludedCount > 0
+                  ? `, ${exportSuccess.excludedCount.toLocaleString()} excluded employee row${exportSuccess.excludedCount === 1 ? '' : 's'} (with highlighted duplicate errors), `
+                  : ' + '}
+                and Source Traceability sheet.
               </span>
             </div>
             <button

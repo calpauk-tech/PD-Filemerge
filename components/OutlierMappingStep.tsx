@@ -5,6 +5,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   FileSpreadsheet,
+  Filter,
   Layers,
   Plus,
   RefreshCw,
@@ -18,6 +19,17 @@ import {
   type UploadedSpreadsheet,
 } from '../types';
 import { buildOutlierSchemaGroups } from '../utils/spreadsheetEngine';
+import { ScrollableTableContainer } from './ScrollableTableContainer';
+import { SearchableColumnSelect } from './SearchableColumnSelect';
+
+type MappingStatusFilter =
+  | 'all'
+  | 'unmapped'
+  | 'auto'
+  | 'manual'
+  | 'exact'
+  | 'ignored'
+  | 'collision';
 
 interface OutlierMappingStepProps {
   files: UploadedSpreadsheet[];
@@ -91,6 +103,7 @@ export const OutlierMappingStep: React.FC<OutlierMappingStepProps> = ({
   const [selectedFileId, setSelectedFileId] = useState<string | null>(
     outlierFiles[0]?.id ?? validFiles[0]?.id ?? null
   );
+  const [statusFilter, setStatusFilter] = useState<MappingStatusFilter>('all');
 
   // Keep selection valid if groups/files change
   useEffect(() => {
@@ -170,9 +183,119 @@ export const OutlierMappingStep: React.FC<OutlierMappingStepProps> = ({
     const duplicateTargets = Array.from(targetCounts.entries())
       .filter(([, count]) => count > 1)
       .map(([id]) => id);
+    const usedTargetSet = new Set<string>(targetCounts.keys());
 
     const missingMasters = masterColumns.filter((m) => !targetCounts.has(m.id));
     const totalGroupRows = editorContext.affectedFiles.reduce((s, f) => s + f.rows.length, 0);
+
+    // Pre-classify every source column while keeping its original colPos intact
+    const classifiedColumns = repFile.columns.map((col, colPos) => {
+      const targetId = repMapping?.colIndexToMasterId[col.index] ?? IGNORE_COLUMN_TARGET;
+      const matchKind = repMapping?.matchKinds[col.index] ?? 'unmapped';
+      const isCollision =
+        targetId !== IGNORE_COLUMN_TARGET && duplicateTargets.includes(targetId);
+      const isIgnored = targetId === IGNORE_COLUMN_TARGET;
+      const isUnmapped = isIgnored && matchKind !== 'manual';
+
+      let rowStatus: Exclude<MappingStatusFilter, 'all'>;
+      if (isCollision) rowStatus = 'collision';
+      else if (isUnmapped) rowStatus = 'unmapped';
+      else if (isIgnored) rowStatus = 'ignored';
+      else if (matchKind === 'exact') rowStatus = 'exact';
+      else if (matchKind === 'auto') rowStatus = 'auto';
+      else rowStatus = 'manual';
+
+      return { col, colPos, targetId, matchKind, isCollision, isIgnored, isUnmapped, rowStatus };
+    });
+
+    const statusCounts: Record<Exclude<MappingStatusFilter, 'all'>, number> = {
+      unmapped: 0,
+      auto: 0,
+      manual: 0,
+      exact: 0,
+      ignored: 0,
+      collision: 0,
+    };
+    for (const item of classifiedColumns) {
+      statusCounts[item.rowStatus] += 1;
+    }
+
+    const visibleColumns =
+      statusFilter === 'all'
+        ? classifiedColumns
+        : classifiedColumns.filter((item) => item.rowStatus === statusFilter);
+
+    const filterOptions: {
+      key: MappingStatusFilter;
+      label: string;
+      count: number;
+      activeClass: string;
+      inactiveClass: string;
+      show?: boolean;
+    }[] = [
+      {
+        key: 'all',
+        label: 'All',
+        count: classifiedColumns.length,
+        activeClass: 'bg-gray-900 text-white border-gray-900',
+        inactiveClass: 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50',
+      },
+      {
+        key: 'unmapped',
+        label: 'Unmapped',
+        count: statusCounts.unmapped,
+        activeClass: 'bg-red-600 text-white border-red-600',
+        inactiveClass:
+          statusCounts.unmapped > 0
+            ? 'bg-red-50/60 text-red-700 border-red-200 hover:bg-red-50'
+            : 'bg-white text-gray-500 border-gray-200 hover:bg-gray-50',
+      },
+      {
+        key: 'auto',
+        label: 'Auto-matched',
+        count: statusCounts.auto,
+        activeClass: 'bg-orange-700 text-white border-orange-700',
+        inactiveClass:
+          statusCounts.auto > 0
+            ? 'bg-orange-50/70 text-orange-800 border-orange-200 hover:bg-orange-50'
+            : 'bg-white text-gray-500 border-gray-200 hover:bg-gray-50',
+      },
+      {
+        key: 'manual',
+        label: 'Manual',
+        count: statusCounts.manual,
+        activeClass: 'bg-blue-600 text-white border-blue-600',
+        inactiveClass:
+          statusCounts.manual > 0
+            ? 'bg-blue-50/70 text-blue-700 border-blue-200 hover:bg-blue-50'
+            : 'bg-white text-gray-500 border-gray-200 hover:bg-gray-50',
+      },
+      {
+        key: 'exact',
+        label: 'Exact match',
+        count: statusCounts.exact,
+        activeClass: 'bg-green-700 text-white border-green-700',
+        inactiveClass:
+          statusCounts.exact > 0
+            ? 'bg-green-50/70 text-green-800 border-green-200 hover:bg-green-50'
+            : 'bg-white text-gray-500 border-gray-200 hover:bg-gray-50',
+      },
+      {
+        key: 'ignored',
+        label: 'Ignored',
+        count: statusCounts.ignored,
+        activeClass: 'bg-gray-700 text-white border-gray-700',
+        inactiveClass: 'bg-white text-gray-600 border-gray-200 hover:bg-gray-50',
+      },
+      {
+        key: 'collision',
+        label: 'Collision',
+        count: statusCounts.collision,
+        activeClass: 'bg-red-700 text-white border-red-700',
+        inactiveClass: 'bg-red-50 text-red-700 border-red-300 hover:bg-red-100',
+        show: statusCounts.collision > 0 || statusFilter === 'collision',
+      },
+    ];
 
     return (
       <div className="border border-gray-200 rounded-xl overflow-hidden bg-white">
@@ -219,6 +342,31 @@ export const OutlierMappingStep: React.FC<OutlierMappingStepProps> = ({
           )}
         </div>
 
+        {/* Status Filter Bar */}
+        <div className="px-5 py-2.5 bg-white border-b border-gray-200 flex flex-wrap items-center gap-2">
+          <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-gray-500 mr-1">
+            <Filter className="w-3.5 h-3.5" />
+            Filter status:
+          </span>
+          {filterOptions
+            .filter((opt) => opt.show !== false)
+            .map((opt) => {
+              const isActive = statusFilter === opt.key;
+              return (
+                <button
+                  key={opt.key}
+                  type="button"
+                  onClick={() => setStatusFilter(opt.key)}
+                  className={`px-2.5 py-1 text-xs font-semibold rounded-md border transition-colors whitespace-nowrap tabular-nums ${
+                    isActive ? opt.activeClass : opt.inactiveClass
+                  }`}
+                >
+                  {opt.label} ({opt.count})
+                </button>
+              );
+            })}
+        </div>
+
         {/* Divergence Warning when group members have individual overrides */}
         {editorContext.hasDivergence && (
           <div className="px-5 py-2.5 bg-amber-50 border-b border-amber-200 text-xs text-amber-800 flex items-center gap-2">
@@ -241,119 +389,144 @@ export const OutlierMappingStep: React.FC<OutlierMappingStepProps> = ({
         )}
 
         {/* Source Columns Mapping Table */}
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-sm">
+        <ScrollableTableContainer>
+          <table className="w-full min-w-[820px] text-left text-sm">
             <thead className="bg-gray-50/70 border-b border-gray-200">
               <tr>
-                <th className="py-2.5 px-4 font-semibold text-gray-700">Source Column</th>
-                <th className="py-2.5 px-4 font-semibold text-gray-700">Sample Values</th>
-                <th className="py-2.5 px-4 font-semibold text-gray-700 min-w-[240px]">
+                <th className="py-2.5 px-4 font-semibold text-gray-700 min-w-[200px]">Source Column</th>
+                <th className="py-2.5 px-4 font-semibold text-gray-700 min-w-[240px]">Sample Values</th>
+                <th className="py-2.5 px-4 font-semibold text-gray-700 min-w-[290px]">
                   Target Master Column
                 </th>
-                <th className="py-2.5 px-4 font-semibold text-gray-700 w-36">Match</th>
+                <th className="py-2.5 px-4 font-semibold text-gray-700 min-w-[140px]">Match</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-gray-100">
-              {repFile.columns.map((col, colPos) => {
-                const targetId =
-                  repMapping?.colIndexToMasterId[col.index] ?? IGNORE_COLUMN_TARGET;
-                const matchKind = repMapping?.matchKinds[col.index] ?? 'unmapped';
-                const isCollision =
-                  targetId !== IGNORE_COLUMN_TARGET && duplicateTargets.includes(targetId);
-                const isIgnored = targetId === IGNORE_COLUMN_TARGET;
+              {visibleColumns.length === 0 ? (
+                <tr>
+                  <td colSpan={4} className="py-10 px-4 text-center text-sm text-gray-500">
+                    <p>No columns in this file match the selected status filter.</p>
+                    <button
+                      type="button"
+                      onClick={() => setStatusFilter('all')}
+                      className="mt-2 text-xs font-semibold text-blue-600 hover:text-blue-800 underline"
+                    >
+                      Show all {classifiedColumns.length} columns
+                    </button>
+                  </td>
+                </tr>
+              ) : (
+                visibleColumns.map(
+                  ({
+                    col,
+                    colPos,
+                    targetId,
+                    matchKind,
+                    isCollision,
+                    isIgnored,
+                    isUnmapped,
+                  }) => {
+                    const selectClass = isCollision
+                      ? 'border-red-400 bg-red-50 text-red-900 focus:ring-red-400'
+                      : isUnmapped
+                        ? 'border-red-300 bg-red-50/60 text-red-900 focus:ring-red-400'
+                        : isIgnored
+                          ? 'border-gray-300 bg-gray-50 text-gray-600 focus:ring-blue-500'
+                          : matchKind === 'exact'
+                            ? 'border-green-300 bg-green-50/50 text-gray-900 focus:ring-green-500'
+                            : matchKind === 'auto'
+                              ? 'border-orange-400 bg-orange-50/70 text-orange-950 focus:ring-orange-400'
+                              : 'border-blue-400 bg-blue-50/60 text-gray-900 focus:ring-blue-500';
 
-                const selectClass = isCollision
-                  ? 'border-red-400 bg-red-50 text-red-900 focus:ring-red-400'
-                  : isIgnored
-                    ? 'border-amber-300 bg-amber-50/60 text-gray-700 focus:ring-blue-500'
-                    : matchKind === 'exact'
-                      ? 'border-green-300 bg-green-50/40 text-gray-900 focus:ring-blue-500'
-                      : 'border-blue-300 bg-blue-50/40 text-gray-900 focus:ring-blue-500';
-
-                return (
-                  <tr key={`${repFile.id}_${col.index}`} className="hover:bg-gray-50/60 transition-colors">
-                    <td className="py-3 px-4 align-middle">
-                      <p className="font-semibold text-gray-900">{col.uniqueHeader}</p>
-                      <p className="text-xs text-gray-400 tabular-nums">
-                        {col.nonEmptyCount.toLocaleString()} populated row{col.nonEmptyCount === 1 ? '' : 's'}
-                      </p>
-                    </td>
-                    <td className="py-3 px-4 align-middle">
-                      {col.sampleValues.length > 0 ? (
-                        <p
-                          className="text-xs font-mono text-gray-600 truncate max-w-[230px]"
-                          title={col.sampleValues.join(' | ')}
-                        >
-                          {col.sampleValues.join(', ')}
-                        </p>
-                      ) : (
-                        <span className="text-xs text-gray-400 italic">Empty column</span>
-                      )}
-                    </td>
-                    <td className="py-3 px-4 align-middle">
-                      <select
-                        value={targetId}
-                        onChange={(e) => {
-                          const nextVal = e.target.value;
-                          if (editorContext.isGroup) {
-                            onUpdateGroupMapping(editorContext.affectedFileIds, colPos, nextVal);
-                          } else {
-                            onUpdateFileMapping(repFile.id, col.index, nextVal);
-                          }
-                        }}
-                        className={`w-full px-3 py-2 text-xs font-medium border rounded-lg focus:outline-none focus:ring-2 transition-colors ${selectClass}`}
+                    return (
+                      <tr
+                        key={`${repFile.id}_${col.index}`}
+                        className="hover:bg-gray-50/60 transition-colors"
                       >
-                        <option value={IGNORE_COLUMN_TARGET}>Do not import (Ignore column)</option>
-                        {masterColumns.map((mc) => {
-                          const alreadyUsedElsewhere =
-                            targetCounts.has(mc.id) && targetId !== mc.id;
-                          return (
-                            <option key={mc.id} value={mc.id}>
-                              {mc.name}
-                              {alreadyUsedElsewhere ? ' (Already mapped)' : ''}
-                            </option>
-                          );
-                        })}
-                      </select>
-                    </td>
-                    <td className="py-3 px-4 align-middle text-xs">
-                      {isCollision ? (
-                        <span className="text-red-600 font-semibold">Collision</span>
-                      ) : isIgnored ? (
-                        <div className="flex flex-col items-start gap-1">
-                          <span className="text-amber-700 font-medium">
-                            {matchKind === 'manual' ? 'Ignored' : 'Unmapped'}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              onPromoteColumnToMaster(
-                                editorContext.affectedFileIds,
-                                colPos,
-                                col.index,
-                                col.rawHeader
-                              )
-                            }
-                            className="inline-flex items-center gap-1 text-[11px] font-semibold text-blue-600 hover:text-blue-800 whitespace-nowrap"
-                          >
-                            <Plus className="w-3 h-3" />
-                            Add to Master
-                          </button>
-                        </div>
-                      ) : matchKind === 'exact' ? (
-                        <span className="text-green-700 font-medium">Exact match</span>
-                      ) : matchKind === 'auto' ? (
-                        <span className="text-blue-700 font-medium">Auto-matched</span>
-                      ) : (
-                        <span className="text-blue-700 font-medium">Mapped manually</span>
-                      )}
-                    </td>
-                  </tr>
-                );
-              })}
+                        <td className="py-3 px-4 align-middle">
+                          <p className="font-semibold text-gray-900">{col.uniqueHeader}</p>
+                          <p className="text-xs text-gray-400 tabular-nums">
+                            {col.nonEmptyCount.toLocaleString()} populated row
+                            {col.nonEmptyCount === 1 ? '' : 's'}
+                          </p>
+                        </td>
+                        <td className="py-3 px-4 align-middle">
+                          {col.sampleValues.length > 0 ? (
+                            <p
+                              className="text-xs font-mono text-gray-600 max-w-[340px] truncate"
+                              title={col.sampleValues.join(' | ')}
+                            >
+                              {col.sampleValues.join(', ')}
+                            </p>
+                          ) : (
+                            <span className="text-xs text-gray-400 italic">Empty column</span>
+                          )}
+                        </td>
+                        <td className="py-3 px-4 align-middle">
+                          <SearchableColumnSelect
+                            value={targetId}
+                            masterColumns={masterColumns}
+                            usedTargetIds={usedTargetSet}
+                            triggerClassName={selectClass}
+                            onChange={(nextVal) => {
+                              if (editorContext.isGroup) {
+                                onUpdateGroupMapping(
+                                  editorContext.affectedFileIds,
+                                  colPos,
+                                  nextVal
+                                );
+                              } else {
+                                onUpdateFileMapping(repFile.id, col.index, nextVal);
+                              }
+                            }}
+                          />
+                        </td>
+                        <td className="py-3 px-4 align-middle text-xs whitespace-nowrap">
+                          {isCollision ? (
+                            <span className="text-red-600 font-semibold">Collision</span>
+                          ) : isIgnored ? (
+                            <div className="flex flex-col items-start gap-1">
+                              <span
+                                className={
+                                  isUnmapped
+                                    ? 'text-red-600 font-semibold'
+                                    : 'text-gray-500 font-medium'
+                                }
+                              >
+                                {isUnmapped ? 'Unmapped' : 'Ignored'}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onPromoteColumnToMaster(
+                                    editorContext.affectedFileIds,
+                                    colPos,
+                                    col.index,
+                                    col.rawHeader
+                                  )
+                                }
+                                className="inline-flex items-center gap-1 text-[11px] font-semibold text-blue-600 hover:text-blue-800 whitespace-nowrap"
+                              >
+                                <Plus className="w-3 h-3" />
+                                Add to Master
+                              </button>
+                            </div>
+                          ) : matchKind === 'exact' ? (
+                            <span className="text-green-700 font-semibold">Exact match</span>
+                          ) : matchKind === 'auto' ? (
+                            <span className="text-orange-700 font-semibold">Auto-matched</span>
+                          ) : (
+                            <span className="text-blue-700 font-semibold">Mapped manually</span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  }
+                )
+              )}
             </tbody>
           </table>
-        </div>
+        </ScrollableTableContainer>
 
         {/* Missing Master Columns Section */}
         {missingMasters.length > 0 && (
@@ -404,7 +577,7 @@ export const OutlierMappingStep: React.FC<OutlierMappingStepProps> = ({
   };
 
   return (
-    <div className="bg-white p-8 rounded-xl shadow-lg border border-gray-200 max-w-7xl mx-auto">
+    <div className="bg-white p-6 sm:p-8 rounded-xl shadow-lg border border-gray-200 w-full mx-auto">
       {/* Header */}
       <div className="flex flex-col lg:flex-row lg:items-start lg:justify-between gap-4 mb-6">
         <div>
@@ -497,7 +670,7 @@ export const OutlierMappingStep: React.FC<OutlierMappingStepProps> = ({
           ) : (
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
               {/* Left Selector List */}
-              <div className="lg:col-span-4 space-y-2 max-h-[640px] overflow-y-auto pr-1">
+              <div className="lg:col-span-3 space-y-2 max-h-[680px] overflow-y-auto pr-1">
                 {viewMode === 'grouped'
                   ? outlierGroups.map((group, idx) => {
                       const isSelected = activeGroup?.signature === group.signature;
@@ -521,7 +694,7 @@ export const OutlierMappingStep: React.FC<OutlierMappingStepProps> = ({
                             {group.hasCollisions ? (
                               <span className="text-xs font-semibold text-red-600 shrink-0">Collision</span>
                             ) : group.unmappedCount > 0 ? (
-                              <span className="text-xs font-semibold text-amber-700 shrink-0 tabular-nums">
+                              <span className="text-xs font-semibold text-red-600 shrink-0 tabular-nums">
                                 {group.unmappedCount} unmapped
                               </span>
                             ) : (
@@ -569,7 +742,7 @@ export const OutlierMappingStep: React.FC<OutlierMappingStepProps> = ({
                             {hasCol ? (
                               <span className="text-xs font-semibold text-red-600 shrink-0">Collision</span>
                             ) : unmapped > 0 ? (
-                              <span className="text-xs font-semibold text-amber-700 shrink-0 tabular-nums">
+                              <span className="text-xs font-semibold text-red-600 shrink-0 tabular-nums">
                                 {unmapped} unmapped
                               </span>
                             ) : (
@@ -588,7 +761,7 @@ export const OutlierMappingStep: React.FC<OutlierMappingStepProps> = ({
               </div>
 
               {/* Right Mapping Editor */}
-              <div className="lg:col-span-8">{renderMappingEditor()}</div>
+              <div className="lg:col-span-9 min-w-0">{renderMappingEditor()}</div>
             </div>
           )}
         </>
@@ -603,8 +776,8 @@ export const OutlierMappingStep: React.FC<OutlierMappingStepProps> = ({
             </div>
           ) : (
             <div className="border border-gray-200 rounded-lg overflow-hidden">
-              <div className="max-h-[440px] overflow-y-auto">
-                <table className="w-full text-left text-sm">
+              <ScrollableTableContainer maxHeightClass="max-h-[440px] overflow-y-auto">
+                <table className="w-full min-w-[680px] text-left text-sm">
                   <thead className="bg-gray-50 sticky top-0 border-b border-gray-200">
                     <tr>
                       <th className="py-2.5 px-4 font-semibold text-gray-700">File Name</th>
@@ -623,7 +796,7 @@ export const OutlierMappingStep: React.FC<OutlierMappingStepProps> = ({
                           <td className="py-2.5 px-4 font-medium text-gray-900">
                             <div className="flex items-center gap-2">
                               <FileSpreadsheet className="w-4 h-4 text-green-600 shrink-0" />
-                              <span className="truncate max-w-sm" title={file.fileName}>
+                              <span className="truncate max-w-md" title={file.fileName}>
                                 {file.fileName}
                               </span>
                             </div>
@@ -636,11 +809,11 @@ export const OutlierMappingStep: React.FC<OutlierMappingStepProps> = ({
                           </td>
                           <td className="py-2.5 px-4 text-xs">
                             {isReordered ? (
-                              <span className="text-blue-700 font-medium">
+                              <span className="text-orange-700 font-semibold">
                                 Reordered columns (Auto-aligned to master)
                               </span>
                             ) : (
-                              <span className="text-green-700 font-medium">
+                              <span className="text-green-700 font-semibold">
                                 Exact master match
                               </span>
                             )}
@@ -663,7 +836,7 @@ export const OutlierMappingStep: React.FC<OutlierMappingStepProps> = ({
                     })}
                   </tbody>
                 </table>
-              </div>
+              </ScrollableTableContainer>
             </div>
           )}
         </div>

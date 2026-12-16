@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import type { UploadedSpreadsheet } from '../types';
 import { formatFileSize } from '../utils/spreadsheetEngine';
+import { ScrollableTableContainer } from './ScrollableTableContainer';
 
 interface BatchUploadStepProps {
   files: UploadedSpreadsheet[];
@@ -113,7 +114,7 @@ export const BatchUploadStep: React.FC<BatchUploadStepProps> = ({
       : 0;
 
   return (
-    <div className="bg-white p-8 rounded-xl shadow-lg border border-gray-200 max-w-6xl mx-auto">
+    <div className="bg-white p-6 sm:p-8 rounded-xl shadow-lg border border-gray-200 w-full mx-auto">
       <div className="flex flex-col md:flex-row md:items-start md:justify-between gap-4 mb-6">
         <div>
           <h2 className="text-2xl font-bold text-gray-900">Upload Employee Spreadsheets</h2>
@@ -283,8 +284,8 @@ export const BatchUploadStep: React.FC<BatchUploadStepProps> = ({
           </div>
 
           <div className="mt-4 border border-gray-200 rounded-lg overflow-hidden">
-            <div className="max-h-[420px] overflow-y-auto">
-              <table className="w-full text-left text-sm">
+            <ScrollableTableContainer maxHeightClass="max-h-[440px] overflow-y-auto">
+              <table className="w-full min-w-[700px] text-left text-sm">
                 <thead className="bg-gray-50 sticky top-0 border-b border-gray-200 z-10">
                   <tr>
                     <th className="py-2.5 px-4 font-semibold text-gray-700">File Name</th>
@@ -387,7 +388,7 @@ export const BatchUploadStep: React.FC<BatchUploadStepProps> = ({
                   )}
                 </tbody>
               </table>
-            </div>
+            </ScrollableTableContainer>
           </div>
         </div>
       )}

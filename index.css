@@ -23,8 +23,7 @@ body {
 }
 
 /* Force light appearance for form elements explicitly */
-input:where(:not([type="button"]):not([type="submit"]):not([type="reset"]):not([type="file"])), 
-select, 
+input:where(:not([type="button"]):not([type="submit"]):not([type="reset"]):not([type="file"]):not([type="range"]):not([type="checkbox"])), 
 textarea {
   background-color: #ffffff !important;
   color: #1f2937 !important; /* gray-800 */
@@ -32,10 +31,47 @@ textarea {
   color-scheme: light !important;
 }
 
+select {
+  background-color: #ffffff;
+  color: #1f2937; /* gray-800 */
+  border-color: #d1d5db; /* gray-300 */
+  color-scheme: light !important;
+}
+
 /* Specific style for inputs when focused to ensure border/ring visibility */
-input:focus, select:focus, textarea:focus {
+input:where(:not([type="range"]):not([type="checkbox"])):focus, textarea:focus {
     border-color: #3b82f6 !important; /* blue-500 */
     background-color: #ffffff !important;
+}
+
+select:focus {
+    border-color: #3b82f6 !important; /* blue-500 */
+}
+
+/* Always-visible subtle scrollbar for wide / zoomed data tables */
+.table-scroll-x {
+  scrollbar-width: thin;
+  scrollbar-color: #9ca3af #f3f4f6;
+}
+.table-scroll-x::-webkit-scrollbar {
+  height: 10px;
+  width: 10px;
+}
+.table-scroll-x::-webkit-scrollbar-track {
+  background: #f3f4f6;
+}
+.table-scroll-x::-webkit-scrollbar-thumb {
+  background-color: #9ca3af;
+  border-radius: 6px;
+  border: 2px solid #f3f4f6;
+}
+.table-scroll-x::-webkit-scrollbar-thumb:hover {
+  background-color: #6b7280;
+}
+
+.table-h-slider {
+  background: #e5e7eb;
+  color-scheme: light;
 }
 
 /* Custom Checkbox Styling to guarantee white background in dark mode */

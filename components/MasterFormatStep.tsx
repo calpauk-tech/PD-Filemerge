@@ -20,6 +20,7 @@ import {
   computeHeaderSignature,
   normalizeHeader,
 } from '../utils/spreadsheetEngine';
+import { ScrollableTableContainer } from './ScrollableTableContainer';
 
 interface MasterFormatStepProps {
   files: UploadedSpreadsheet[];
@@ -118,7 +119,7 @@ export const MasterFormatStep: React.FC<MasterFormatStepProps> = ({
   };
 
   return (
-    <div className="bg-white p-8 rounded-xl shadow-lg border border-gray-200 max-w-6xl mx-auto">
+    <div className="bg-white p-6 sm:p-8 rounded-xl shadow-lg border border-gray-200 w-full mx-auto">
       <div className="flex flex-col md:flex-row md:items-start md:justify-between gap-4 mb-6">
         <div>
           <h2 className="text-2xl font-bold text-gray-900">Master Column Format</h2>
@@ -273,8 +274,8 @@ export const MasterFormatStep: React.FC<MasterFormatStepProps> = ({
         )}
 
         <div className="border border-gray-200 rounded-lg overflow-hidden">
-          <div className="max-h-[380px] overflow-y-auto">
-            <table className="w-full text-left text-sm">
+          <ScrollableTableContainer maxHeightClass="max-h-[400px] overflow-y-auto">
+            <table className="w-full min-w-[640px] text-left text-sm">
               <thead className="bg-gray-50 sticky top-0 border-b border-gray-200 z-10">
                 <tr>
                   <th className="py-2.5 px-4 font-semibold text-gray-700 w-16">#</th>
@@ -367,7 +368,7 @@ export const MasterFormatStep: React.FC<MasterFormatStepProps> = ({
                 })}
               </tbody>
             </table>
-          </div>
+          </ScrollableTableContainer>
 
           {/* Add Column Bar */}
           <form

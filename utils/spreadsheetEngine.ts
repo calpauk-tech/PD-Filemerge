@@ -948,7 +948,9 @@ export const mergeRowsStrictly = (
 };
 
 /**
- * Auto-detects the best identity columns among Master Columns for duplicate review.
+ * Auto-detects the default duplicate-check configuration among Master Columns.
+ * Pre-selects the detected Email column by default (or falls back to Employee ID / Full Name
+ * if no Email column exists), while allowing the user to toggle any additional master columns.
  */
 export const detectDefaultDuplicateConfig = (
   masterColumns: MasterColumn[]
@@ -965,18 +967,59 @@ export const detectDefaultDuplicateConfig = (
     return partial ? partial.id : null;
   };
 
-  const emailColumnId = findByTerms(['email', 'e-mail', 'username', 'user name', 'mail', 'brugernavn', 'e-post']);
-  const employeeIdColumnId = findByTerms(['salary identifier', 'payroll id', 'employee id', 'salary id', 'staff id', 'emp id', 'lønnummer', 'personalnummer']);
-  const firstNameColumnId = findByTerms(['first name', 'firstname', 'fornavn', 'förnamn', 'vorname', 'given name']);
-  const lastNameColumnId = findByTerms(['last name', 'lastname', 'surname', 'efternavn', 'efternamn', 'nachname', 'family name']);
+  const emailColumnId = findByTerms([
+    'email',
+    'e-mail',
+    'username',
+    'user name',
+    'mail',
+    'brugernavn',
+    'e-post',
+  ]);
+  const employeeIdColumnId = findByTerms([
+    'salary identifier',
+    'payroll id',
+    'employee id',
+    'salary id',
+    's.id',
+    'sid',
+    'staff id',
+    'emp id',
+    'lønnummer',
+    'personalnummer',
+  ]);
+  const firstNameColumnId = findByTerms([
+    'first name',
+    'firstname',
+    'fornavn',
+    'förnamn',
+    'vorname',
+    'given name',
+  ]);
+  const lastNameColumnId = findByTerms([
+    'last name',
+    'lastname',
+    'surname',
+    'efternavn',
+    'efternamn',
+    'nachname',
+    'family name',
+  ]);
   const fullNameColumnId = findByTerms(['full name', 'fullname', 'employee name', 'name', 'navn']);
 
+  const checkedColumnIds: string[] = [];
+  if (emailColumnId) {
+    checkedColumnIds.push(emailColumnId);
+  } else if (employeeIdColumnId) {
+    checkedColumnIds.push(employeeIdColumnId);
+  }
+
   return {
-    checkEmail: Boolean(emailColumnId),
-    checkEmployeeId: Boolean(employeeIdColumnId),
-    checkFullName: !emailColumnId && !employeeIdColumnId && Boolean(fullNameColumnId || (firstNameColumnId && lastNameColumnId)),
+    checkedColumnIds,
+    checkFullName:
+      checkedColumnIds.length === 0 &&
+      Boolean(fullNameColumnId || (firstNameColumnId && lastNameColumnId)),
     emailColumnId,
-    employeeIdColumnId,
     firstNameColumnId,
     lastNameColumnId,
     fullNameColumnId,
@@ -984,17 +1027,22 @@ export const detectDefaultDuplicateConfig = (
 };
 
 /**
- * Flags potential duplicate employee records across or within files without silently removing them.
+ * Flags potential duplicate employee records across or within files for every active
+ * user-selected field without suppressing multi-field overlaps or altering cell values.
  */
 export const detectDuplicateGroups = (
   mergedRows: MergedRowWithLineage[],
+  masterColumns: MasterColumn[],
   config: DuplicateDetectionConfig
 ): DuplicateGroup[] => {
   const groups: DuplicateGroup[] = [];
-  const seenRecordPairs = new Set<string>();
+  const masterColById = new Map<string, MasterColumn>(masterColumns.map((c) => [c.id, c]));
 
   const collectByRule = (
-    reason: DuplicateGroup['reason'],
+    ruleKey: string,
+    kind: DuplicateGroup['kind'],
+    columnIds: string[],
+    fieldName: string,
     reasonLabel: string,
     extractKey: (row: MergedRowWithLineage) => { normKey: string; displayValue: string } | null
   ) => {
@@ -1015,16 +1063,12 @@ export const detectDuplicateGroups = (
 
     for (const [normKey, entry] of bucket.entries()) {
       if (entry.rows.length < 2) continue;
-      const pairSig = entry.rows
-        .map((r) => r.recordId)
-        .sort()
-        .join('|');
-      if (seenRecordPairs.has(pairSig)) continue;
-      seenRecordPairs.add(pairSig);
 
       groups.push({
-        groupId: `${reason}_${normKey}`,
-        reason,
+        groupId: `${ruleKey}_${normKey}`,
+        kind,
+        columnIds,
+        fieldName,
         reasonLabel,
         matchValue: entry.displayValue,
         records: entry.rows,
@@ -1032,42 +1076,66 @@ export const detectDuplicateGroups = (
     }
   };
 
-  if (config.checkEmail && config.emailColumnId) {
-    const colId = config.emailColumnId;
-    collectByRule('email', 'Matching Email / Username', (row) => {
-      const val = (row.valuesByMasterId[colId] || '').trim();
-      if (!val) return null;
-      return { normKey: val.toLowerCase(), displayValue: val };
-    });
+  // 1. Check every user-selected master column independently
+  for (const colId of config.checkedColumnIds) {
+    const col = masterColById.get(colId);
+    if (!col) continue;
+    const fieldName = col.name.trim() || 'Column';
+    collectByRule(
+      `col_${col.id}`,
+      'column',
+      [col.id],
+      fieldName,
+      `Duplicate ${fieldName}`,
+      (row) => {
+        const val = (row.valuesByMasterId[col.id] || '').trim();
+        if (!val) return null;
+        return { normKey: val.toLowerCase(), displayValue: val };
+      }
+    );
   }
 
-  if (config.checkEmployeeId && config.employeeIdColumnId) {
-    const colId = config.employeeIdColumnId;
-    collectByRule('employee_id', 'Matching Employee / Payroll ID', (row) => {
-      const val = (row.valuesByMasterId[colId] || '').trim();
-      if (!val) return null;
-      return { normKey: val.toLowerCase(), displayValue: val };
-    });
-  }
-
+  // 2. Optional combined Full Name (First + Last Name) duplicate check
   if (config.checkFullName) {
-    if (config.firstNameColumnId && config.lastNameColumnId) {
+    if (
+      config.firstNameColumnId &&
+      config.lastNameColumnId &&
+      masterColById.has(config.firstNameColumnId) &&
+      masterColById.has(config.lastNameColumnId)
+    ) {
       const fnId = config.firstNameColumnId;
       const lnId = config.lastNameColumnId;
-      collectByRule('full_name', 'Matching First + Last Name', (row) => {
-        const fn = (row.valuesByMasterId[fnId] || '').trim();
-        const ln = (row.valuesByMasterId[lnId] || '').trim();
-        if (!fn || !ln) return null;
-        const combined = `${fn} ${ln}`;
-        return { normKey: combined.toLowerCase().replace(/\s+/g, ' '), displayValue: combined };
-      });
-    } else if (config.fullNameColumnId) {
+      collectByRule(
+        'full_name',
+        'full_name',
+        [fnId, lnId],
+        'Full Name',
+        'Duplicate Full Name',
+        (row) => {
+          const fn = (row.valuesByMasterId[fnId] || '').trim();
+          const ln = (row.valuesByMasterId[lnId] || '').trim();
+          if (!fn || !ln) return null;
+          const combined = `${fn} ${ln}`;
+          return { normKey: combined.toLowerCase().replace(/\s+/g, ' '), displayValue: combined };
+        }
+      );
+    } else if (config.fullNameColumnId && masterColById.has(config.fullNameColumnId)) {
       const fullId = config.fullNameColumnId;
-      collectByRule('full_name', 'Matching Full Name', (row) => {
-        const val = (row.valuesByMasterId[fullId] || '').trim();
-        if (!val) return null;
-        return { normKey: val.toLowerCase().replace(/\s+/g, ' '), displayValue: val };
-      });
+      if (!config.checkedColumnIds.includes(fullId)) {
+        const colName = masterColById.get(fullId)?.name.trim() || 'Full Name';
+        collectByRule(
+          'full_name',
+          'full_name',
+          [fullId],
+          colName,
+          `Duplicate ${colName}`,
+          (row) => {
+            const val = (row.valuesByMasterId[fullId] || '').trim();
+            if (!val) return null;
+            return { normKey: val.toLowerCase().replace(/\s+/g, ' '), displayValue: val };
+          }
+        );
+      }
     }
   }
 
@@ -1075,24 +1143,29 @@ export const detectDuplicateGroups = (
 };
 
 /**
- * Helper to freeze top header row in Sheet 1 ("Employees") via OOXML sheetViews.
+ * Helper to freeze top header row(s) in specified 1-based worksheet XML files via OOXML sheetViews.
  */
-const freezeTopRowInXlsx = async (xlsxData: ArrayBuffer): Promise<Blob> => {
+const freezeTopRowsInXlsx = async (
+  xlsxData: ArrayBuffer,
+  sheetNumbersToFreeze: number[]
+): Promise<Blob> => {
   const zip = await JSZip.loadAsync(xlsxData);
-  const sheet1Path = 'xl/worksheets/sheet1.xml';
-  const sheet1File = zip.file(sheet1Path);
 
-  if (sheet1File) {
-    let sheetXml = await sheet1File.async('string');
-    const frozenViews =
-      '<sheetViews><sheetView tabSelected="1" workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/><selection pane="bottomLeft" activeCell="A2" sqref="A2"/></sheetView></sheetViews>';
+  for (const sheetNum of sheetNumbersToFreeze) {
+    const sheetPath = `xl/worksheets/sheet${sheetNum}.xml`;
+    const sheetFile = zip.file(sheetPath);
+    if (!sheetFile) continue;
+
+    let sheetXml = await sheetFile.async('string');
+    const tabSelectedAttr = sheetNum === 1 ? ' tabSelected="1"' : '';
+    const frozenViews = `<sheetViews><sheetView${tabSelectedAttr} workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/><selection pane="bottomLeft" activeCell="A2" sqref="A2"/></sheetView></sheetViews>`;
 
     if (/<sheetViews>[\s\S]*?<\/sheetViews>/.test(sheetXml)) {
       sheetXml = sheetXml.replace(/<sheetViews>[\s\S]*?<\/sheetViews>/, frozenViews);
     } else {
       sheetXml = sheetXml.replace(/<sheetData>/, `${frozenViews}<sheetData>`);
     }
-    zip.file(sheet1Path, sheetXml);
+    zip.file(sheetPath, sheetXml);
   }
 
   return zip.generateAsync({
@@ -1149,14 +1222,17 @@ const buildEmployeeIdentityPreview = (
 };
 
 /**
- * Generates and downloads a clean, styled two-sheet Excel (.xlsx) workbook entirely locally:
- * - Sheet 1 ("Employees"): Clean standardized employee records matching finalized Master Columns.
- * - Sheet 2 ("Source Traceability"): Merge audit summary, per-file mapping summary, and
+ * Generates and downloads a clean, styled Excel (.xlsx) workbook entirely locally:
+ * - Sheet 1 ("Employees"): Clean standardized included employee records matching finalized Master Columns.
+ * - Sheet 2 ("Excluded Employees", included whenever rows are excluded): Full verbatim row info for
+ *   excluded employees with source origin and highlighted duplicate error cells & reasons.
+ * - Final Sheet ("Source Traceability"): Merge audit summary, per-file mapping summary, and
  *   exact 1-to-1 row-by-row source lineage for every exported employee row.
  */
 export const exportMergedWorkbookXlsx = async ({
   mergedRows,
   excludedRecordIds,
+  duplicateGroups,
   files,
   masterColumns,
   mappings,
@@ -1167,6 +1243,7 @@ export const exportMergedWorkbookXlsx = async ({
 }: {
   mergedRows: MergedRowWithLineage[];
   excludedRecordIds: Set<string>;
+  duplicateGroups: DuplicateGroup[];
   files: UploadedSpreadsheet[];
   masterColumns: MasterColumn[];
   mappings: Record<string, FileColumnMapping>;
@@ -1174,10 +1251,33 @@ export const exportMergedWorkbookXlsx = async ({
   dupConfig: DuplicateDetectionConfig;
   outputFileName: string;
   trimmedWhitespaceInfo?: { applied: boolean; cellCount: number };
-}): Promise<{ exportedRowCount: number; downloadedName: string }> => {
+}): Promise<{ exportedRowCount: number; excludedRowCount: number; downloadedName: string }> => {
   const finalRows = mergedRows.filter((r) => !excludedRecordIds.has(r.recordId));
+  const excludedRows = mergedRows.filter((r) => excludedRecordIds.has(r.recordId));
   const validFiles = files.filter((f) => !f.parseError && f.columns.length > 0);
   const masterNameById = new Map(masterColumns.map((c) => [c.id, c.name]));
+
+  // Build per-record duplicate error lookup for highlighting in Excluded Employees sheet
+  const duplicateInfoByRecordId = new Map<
+    string,
+    { details: string[]; errorMasterColIds: Set<string> }
+  >();
+  for (const grp of duplicateGroups) {
+    const detailText = `${grp.reasonLabel} (${grp.matchValue})`;
+    for (const rec of grp.records) {
+      let info = duplicateInfoByRecordId.get(rec.recordId);
+      if (!info) {
+        info = { details: [], errorMasterColIds: new Set<string>() };
+        duplicateInfoByRecordId.set(rec.recordId, info);
+      }
+      if (!info.details.includes(detailText)) {
+        info.details.push(detailText);
+      }
+      for (const colId of grp.columnIds) {
+        info.errorMasterColIds.add(colId);
+      }
+    }
+  }
 
   // --- SHEET 1: Employees (100% clean, verbatim lossless cells for Planday import) ---
   const headers = masterColumns.map((c) => c.name);
@@ -1236,7 +1336,154 @@ export const exportMergedWorkbookXlsx = async ({
   });
   employeesWs['!cols'] = computeColumnWidths(employeesDisplayAoa, 14, 38);
 
-  // --- SHEET 2: Source Traceability ---
+  // --- OPTIONAL SHEET 2: Excluded Employees (full verbatim row data + highlighted duplicate errors) ---
+  let excludedWs: XLSX.WorkSheet | null = null;
+  if (excludedRows.length > 0) {
+    const excludedMetaHeaders = ['Duplicate / Exclusion Reason', 'Source File', 'Source Row #'];
+    const excludedAllHeaders = [...excludedMetaHeaders, ...headers];
+    const excludedDisplayAoa: string[][] = [excludedAllHeaders];
+
+    const excludedMetaHeaderStyle = {
+      font: { bold: true, color: { rgb: '991B1B' }, sz: 11 },
+      fill: { fgColor: { rgb: 'FEE2E2' } },
+      alignment: { vertical: 'center', horizontal: 'left' },
+      border: {
+        bottom: { style: 'medium', color: { rgb: 'FCA5A5' } },
+        top: { style: 'thin', color: { rgb: 'FECACA' } },
+        left: { style: 'thin', color: { rgb: 'FECACA' } },
+        right: { style: 'thin', color: { rgb: 'FECACA' } },
+      },
+    };
+
+    const dupReasonCellStyle = {
+      font: { bold: true, color: { rgb: '991B1B' }, sz: 10 },
+      fill: { fgColor: { rgb: 'FEE2E2' } },
+      alignment: { vertical: 'center', horizontal: 'left' },
+      border: {
+        top: { style: 'thin', color: { rgb: 'FCA5A5' } },
+        bottom: { style: 'thin', color: { rgb: 'FCA5A5' } },
+        left: { style: 'thin', color: { rgb: 'FCA5A5' } },
+        right: { style: 'thin', color: { rgb: 'FCA5A5' } },
+      },
+    };
+
+    const manualReasonCellStyle = {
+      font: { italic: true, color: { rgb: '4B5563' }, sz: 10 },
+      fill: { fgColor: { rgb: 'F3F4F6' } },
+      alignment: { vertical: 'center', horizontal: 'left' },
+      border: {
+        top: { style: 'thin', color: { rgb: 'E5E7EB' } },
+        bottom: { style: 'thin', color: { rgb: 'E5E7EB' } },
+        left: { style: 'thin', color: { rgb: 'E5E7EB' } },
+        right: { style: 'thin', color: { rgb: 'E5E7EB' } },
+      },
+    };
+
+    const dupErrorDataCellStyle = {
+      font: { bold: true, color: { rgb: '991B1B' } },
+      fill: { fgColor: { rgb: 'FECACA' } },
+      border: {
+        top: { style: 'thin', color: { rgb: 'DC2626' } },
+        bottom: { style: 'thin', color: { rgb: 'DC2626' } },
+        left: { style: 'thin', color: { rgb: 'DC2626' } },
+        right: { style: 'thin', color: { rgb: 'DC2626' } },
+      },
+    };
+
+    const softRowTintStyle = {
+      fill: { fgColor: { rgb: 'FEF2F2' } },
+    };
+
+    excludedWs = {};
+
+    // Header row
+    for (let c = 0; c < excludedAllHeaders.length; c++) {
+      const addr = XLSX.utils.encode_cell({ r: 0, c });
+      excludedWs[addr] = {
+        t: 's',
+        v: excludedAllHeaders[c],
+        s: c < excludedMetaHeaders.length ? excludedMetaHeaderStyle : headerCellStyle,
+      };
+    }
+
+    // Excluded employee rows with full verbatim fields & highlighted duplicate cells
+    for (let rIdx = 0; rIdx < excludedRows.length; rIdx++) {
+      const row = excludedRows[rIdx];
+      const excelRow = rIdx + 1;
+      const dupInfo = duplicateInfoByRecordId.get(row.recordId);
+      const hasDupError = Boolean(dupInfo && dupInfo.details.length > 0);
+      const reasonText = hasDupError
+        ? dupInfo!.details.join(' | ')
+        : 'Manually excluded by user';
+
+      excludedDisplayAoa.push([
+        reasonText,
+        row.fileName,
+        String(row.originalRowNumber),
+        ...masterColumns.map((col) => row.valuesByMasterId[col.id] ?? ''),
+      ]);
+
+      // Col 0: Duplicate / Exclusion Reason
+      excludedWs[XLSX.utils.encode_cell({ r: excelRow, c: 0 })] = {
+        t: 's',
+        v: reasonText,
+        s: hasDupError ? dupReasonCellStyle : manualReasonCellStyle,
+      };
+
+      // Col 1: Source File
+      excludedWs[XLSX.utils.encode_cell({ r: excelRow, c: 1 })] = {
+        t: 's',
+        v: row.fileName,
+        ...(hasDupError ? { s: softRowTintStyle } : {}),
+      };
+
+      // Col 2: Source Row #
+      excludedWs[XLSX.utils.encode_cell({ r: excelRow, c: 2 })] = {
+        t: 'n',
+        v: row.originalRowNumber,
+        ...(hasDupError ? { s: softRowTintStyle } : {}),
+      };
+
+      // Cols 3..N: Full master row information (verbatim) + duplicate cell error highlighting
+      for (let c = 0; c < masterColumns.length; c++) {
+        const col = masterColumns[c];
+        const rawCell = row.rawCellsByMasterId[col.id];
+        const isDuplicateErrorCell = Boolean(dupInfo?.errorMasterColIds.has(col.id));
+        const addr = XLSX.utils.encode_cell({ r: excelRow, c: c + excludedMetaHeaders.length });
+
+        if (!rawCell) {
+          if (isDuplicateErrorCell) {
+            excludedWs[addr] = { t: 's', v: '', s: dupErrorDataCellStyle };
+          } else if (hasDupError) {
+            excludedWs[addr] = { t: 's', v: '', s: softRowTintStyle };
+          }
+          continue;
+        }
+
+        const cellObj: XLSX.CellObject = {
+          t: rawCell.t,
+          v: rawCell.v,
+        };
+        if (rawCell.z !== undefined) {
+          cellObj.z = rawCell.z;
+        }
+        if (isDuplicateErrorCell) {
+          cellObj.s = dupErrorDataCellStyle;
+        } else if (hasDupError) {
+          cellObj.s = softRowTintStyle;
+        }
+        excludedWs[addr] = cellObj;
+      }
+    }
+
+    excludedWs['!ref'] = XLSX.utils.encode_range({
+      s: { r: 0, c: 0 },
+      e: { r: excludedRows.length, c: Math.max(0, excludedAllHeaders.length - 1) },
+    });
+    excludedWs['!cols'] = computeColumnWidths(excludedDisplayAoa, 14, 48);
+  }
+
+  // --- FINAL SHEET: Source Traceability ---
   const totalBlankSkipped = validFiles.reduce((s, f) => s + f.skippedBlankRows, 0);
   const totalHiddenSkipped = validFiles.reduce((s, f) => s + f.skippedHiddenRows, 0);
   const exportedPerFile = new Map<string, number>();
@@ -1250,6 +1497,13 @@ export const exportMergedWorkbookXlsx = async ({
     }
   }
 
+  const activeDupFieldNames: string[] = [
+    ...dupConfig.checkedColumnIds
+      .map((id) => masterNameById.get(id))
+      .filter((n): n is string => Boolean(n)),
+    ...(dupConfig.checkFullName ? ['Full Name'] : []),
+  ];
+
   const traceAoa: string[][] = [];
   const sectionHeaderRows: number[] = [];
   const tableHeaderRows: number[] = [];
@@ -1259,10 +1513,19 @@ export const exportMergedWorkbookXlsx = async ({
   traceAoa.push(['MERGE SUMMARY']);
   traceAoa.push(['Generated At (Local)', new Date().toLocaleString()]);
   traceAoa.push(['Source Files Merged', String(validFiles.length)]);
-  traceAoa.push(['Exported Employee Rows', String(finalRows.length)]);
+  traceAoa.push(['Exported Employee Rows (Employees Sheet)', String(finalRows.length)]);
+  traceAoa.push([
+    'Excluded Employee Rows',
+    excludedRows.length > 0
+      ? `${excludedRows.length} (Exported to "Excluded Employees" sheet with duplicate errors highlighted)`
+      : '0',
+  ]);
+  traceAoa.push([
+    'Duplicate Check Fields Used',
+    activeDupFieldNames.length > 0 ? activeDupFieldNames.join(', ') : 'None',
+  ]);
   traceAoa.push(['Hidden Rows Excluded', String(totalHiddenSkipped)]);
   traceAoa.push(['Auto-Skipped Blank Rows', String(totalBlankSkipped)]);
-  traceAoa.push(['Excluded Duplicate Rows', String(excludedRecordIds.size)]);
   traceAoa.push([
     'Leading/Trailing Spaces Fixed',
     trimmedWhitespaceInfo?.applied
@@ -1283,7 +1546,7 @@ export const exportMergedWorkbookXlsx = async ({
     'Rows Exported',
     'Hidden Rows Excluded',
     'Blank Rows Skipped',
-    'Duplicates Excluded',
+    'Rows Excluded (Moved to Excluded Sheet)',
     'Schema Status',
     'Column Mappings Applied',
   ]);
@@ -1385,10 +1648,15 @@ export const exportMergedWorkbookXlsx = async ({
 
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, employeesWs, 'Employees');
+  const sheetsToFreeze = [1];
+  if (excludedWs) {
+    XLSX.utils.book_append_sheet(wb, excludedWs, 'Excluded Employees');
+    sheetsToFreeze.push(2);
+  }
   XLSX.utils.book_append_sheet(wb, traceWs, 'Source Traceability');
 
   const rawBuffer = XLSX.write(wb, { bookType: 'xlsx', type: 'array' }) as ArrayBuffer;
-  const enhancedBlob = await freezeTopRowInXlsx(rawBuffer);
+  const enhancedBlob = await freezeTopRowsInXlsx(rawBuffer, sheetsToFreeze);
 
   const cleanBase = outputFileName.trim().replace(/\.xlsx$/i, '') || 'Planday_Merged_Employees';
   const downloadedName = `${cleanBase}.xlsx`;
@@ -1402,7 +1670,11 @@ export const exportMergedWorkbookXlsx = async ({
   document.body.removeChild(anchor);
   setTimeout(() => URL.revokeObjectURL(url), 1500);
 
-  return { exportedRowCount: finalRows.length, downloadedName };
+  return {
+    exportedRowCount: finalRows.length,
+    excludedRowCount: excludedRows.length,
+    downloadedName,
+  };
 };
 
 /**
